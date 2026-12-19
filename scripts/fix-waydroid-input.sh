@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# fix-waydroid-input.sh - physical keyboard and clipboard integration for a
+# fix-waydroid-input.sh - physical keyboard, clipboard and mouse integration for a
 # Waydroid session on a Wayland (or X11) host.
 #
 #   * Hide the Android on-screen keyboard while a hardware keyboard is used
@@ -9,6 +9,8 @@
 #   * Diagnose Wayland seat/input forwarding, the persist.waydroid.* input
 #     properties (reported only, never changed) and compositor-specific
 #     shortcut limitations (GNOME, KDE, Sway, Hyprland).
+#   * Mouse: diagnose dropped clicks/drags/camera rotation (host grabs, stray daemons, multi_windows,
+#     fake_touch, guest input devices, adb touch probe) and opt in to --mouse-fix (backed up, --restore undoes it).
 #   * Diagnose host <-> Android clipboard sync and offer a bridge for when the
 #     compositor blocks it: --paste types the host clipboard into the focused
 #     Android text field via `input text`.
@@ -19,7 +21,7 @@
 # binary is stored or downloaded.
 #
 # Usage: ./scripts/fix-waydroid-input.sh [--diagnose] [--dry-run] [--restore]
-#        [--disable-ime] [--paste] [--evdev-on] [--evdev-off] [--yes] [--no-anim]
+#        [--disable-ime] [--mouse-fix] [--mouse-app PKG] [--paste] [--evdev-on] [--evdev-off] [--yes] [--no-anim]
 #
 
 set -Eeuo pipefail
@@ -28,6 +30,8 @@ SCRIPT_NAME="fix-waydroid-input.sh"
 SCRIPT_VERSION="1.0.0"
 SYSTEM_TYPE=""
 MODE_DESCRIPTION=""
+MOUSE_CHANGED=0
+MOUSE_RESTORED=0
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 TOOLKIT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -42,7 +46,7 @@ fi
 source "$UI_LIB"
 
 SUDO_REASON="run settings/input commands inside the Waydroid container (waydroid shell needs root)"
-BACKUP_ROOT="${WAYDROID_TOOLKIT_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/waydroid-toolkit}/input"
+BACKUP_ROOT="${WAYDROID_TOOLKIT_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/waydroid-toolkit}/input-fix"
 SESSION_WAIT_SECS=90
 PASTE_MAX_CHARS=2000
 PROC_INPUT_DEVICES="${PROC_INPUT_DEVICES:-/proc/bus/input/devices}"
@@ -76,7 +80,7 @@ usage() {
     cat <<EOF
 ${C_BOLD:-}Usage:${C_RESET:-} ./scripts/${SCRIPT_NAME} [OPTIONS]
 
-Physical keyboard + clipboard integration for Waydroid.
+Physical keyboard, clipboard and mouse integration for Waydroid.
 
 With no mode flag you get diagnostics and a menu: hide the on-screen keyboard,
 restore it, or type the host clipboard into Android.
@@ -87,11 +91,15 @@ Options:
   --dry-run      Show exactly what would change; change nothing
   --disable-ime  Hide the on-screen keyboard AND disable extra soft IMEs (the default
                  IME is kept); for apps/games where the keyboard still pops up
-  --restore      Undo everything from the original-state backup (keyboard setting,
-                 disabled IMEs)
+  --restore      Undo everything from the backups (keyboard setting, disabled IMEs,
+                 fake_touch / multi_windows from --mouse-fix)
   --evdev-on     Opt-in: expose the host keyboard as /dev/input/event* inside Waydroid so raw-evdev key mappers
                  (K2er ...) can see keys. Temporary: undone by --evdev-off or a container restart
   --evdev-off    Remove the bridged keyboard nodes again
+  --mouse-fix    Fix dropped mouse clicks/drags in touch-only apps: release a toolkit keymapper grab, add the Play Store
+                 (and --mouse-app PKG) to persist.waydroid.fake_touch, optionally turn multi_windows off. Backed up, undone
+                 by --restore; props apply after a session restart. --diagnose already reports mouse findings + an adb probe
+  --mouse-app PKG  Extra package to treat the mouse as touch for (with --mouse-fix)
   --paste        Type the host clipboard into the focused Android text field
   --yes, -y, --non-interactive
                  Auto-confirm prompts (no mode flag: hides the on-screen keyboard)
@@ -708,17 +716,246 @@ paste_host_clipboard() {
 # Plan, menu and summary
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Mouse: click / drag / camera-rotation diagnostics and opt-in fixes
+#
+# Waydroid hands the host mouse to Android as a *pointer* (or, for packages listed in
+# persist.waydroid.fake_touch, as a fake touch). Apps and games that only handle touch
+# (many Play Store screens, camera-rotation drags) then drop button presses and drags,
+# while the home screen (a pointer-aware launcher) works. Separately, a host-side
+# exclusive grab (a key mapper, remapper daemon, a stale evdev bridge) steals the mouse.
+# ---------------------------------------------------------------------------
+
+MOUSE_STATE=""
+MOUSE_FIX=0
+MOUSE_APP=""
+PLAY_STORE_PKG="com.android.vending"
+ADB_SERIAL="${WAYDROID_ADB_SERIAL:-192.168.240.112:5555}"
+KEYMAPPER_BIN="${WAYDROID_TOOLKIT_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/waydroid-toolkit}/keymapper-rust/bin/waydroid-keymapper"
+CONFLICT_DAEMONS=(waydroid-keymapper input-remapper-service input-remapper-reader-service kmonad keyd xremap antimicrox evsieve interception)
+MOUSE_FINDINGS=()
+
+mouse_finding() { MOUSE_FINDINGS+=("$1"); }
+
+prop_get() { timeout 8 waydroid prop get "$1" 2>/dev/null | tr -d '\r' | head -n 1 || true; }
+
+mouse_state_get() { awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/, ""); print; exit}' "$MOUSE_STATE" 2>/dev/null || true; }
+
+mouse_state_set() {
+    local tmp="${MOUSE_STATE}.tmp"
+    { grep -v "^${1}=" "$MOUSE_STATE" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } >"$tmp" && mv -f -- "$tmp" "$MOUSE_STATE"
+}
+
+valid_pkg() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]]; }
+
+host_pointer_devices() {
+    # prints "eventN<TAB>name" for every host device with a mouse handler
+    awk '
+        /^N: Name=/ { name=$0; sub(/^N: Name="/, "", name); sub(/"$/, "", name) }
+        /^H: Handlers=/ { if ($0 ~ /mouse[0-9]+/) { for (i=1;i<=NF;i++) if ($i ~ /^event[0-9]+$/) { print $i "\t" name; break } } }
+    ' "$PROC_INPUT_DEVICES" 2>/dev/null || true
+}
+
+keymapper_grab_active() {
+    # 0 = the toolkit keymapper daemon is running with its keymap (exclusive grab) enabled
+    [[ -x "$KEYMAPPER_BIN" ]] || return 1
+    timeout 4 "$KEYMAPPER_BIN" ctl status 2>/dev/null | grep -Eq '"enabled":[[:space:]]*true'
+}
+
+mouse_adb_probe() {
+    # Injects a harmless 1px corner tap + zero-length swipe through adb (the guest touch layer, bypassing the host).
+    local rc=0 t0=0 t1=0
+    if ! command -v adb >/dev/null 2>&1; then diag_line WARN "adb probe" "adb not installed; cannot separate guest touch layer from host translation"; return 0; fi
+    timeout 8 adb connect "$ADB_SERIAL" >/dev/null 2>&1 || true
+    if ! timeout 6 adb -s "$ADB_SERIAL" get-state >/dev/null 2>&1; then
+        diag_line WARN "adb probe" "${ADB_SERIAL} not reachable (run setup-wireless-adb.sh --enable); guest-vs-host split not tested"
+        return 0
+    fi
+    t0="$(date +%s%N)"
+    timeout 8 adb -s "$ADB_SERIAL" shell input tap 1 1 >/dev/null 2>&1 || rc=$?
+    timeout 8 adb -s "$ADB_SERIAL" shell input swipe 1 1 1 1 30 >/dev/null 2>&1 || rc=$(( rc | $? ))
+    t1="$(date +%s%N)"
+    if (( rc == 0 )); then
+        diag_line PASS "adb touch probe" "tap + swipe accepted by the guest in $(( (t1 - t0) / 1000000 )) ms: the guest touch layer works"
+        mouse_finding "adbok"
+    else
+        diag_line FAIL "adb touch probe" "the guest rejected injected touch (exit ${rc}): the problem is inside Android, not the host mouse"
+        mouse_finding "adbfail"
+    fi
+}
+
+diagnose_mouse() {
+    log_step "Mouse (click, drag, camera rotation)"
+    MOUSE_FINDINGS=()
+    local d="" n=0 line="" v="" mw="" ft="" cap="" devs="" p="" found=""
+    diag_line PASS "Host session" "${XDG_SESSION_TYPE:-unknown} / ${XDG_CURRENT_DESKTOP:-unknown desktop} (WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset})"
+    log_info "  Pointer focus cannot be queried generically from a script: click once inside the Waydroid window, and in multi-window mode each app has its own host window."
+
+    while IFS=$'\t' read -r d line; do
+        [[ -n "$d" ]] || continue
+        n=$(( n + 1 ))
+        diag_line PASS "Host pointer" "/dev/input/${d}  ${line}"
+    done < <(host_pointer_devices)
+    if (( n == 0 )); then diag_line WARN "Host pointer" "no mouse found in ${PROC_INPUT_DEVICES}"; fi
+
+    for p in "${CONFLICT_DAEMONS[@]}"; do
+        if pgrep -x "$p" >/dev/null 2>&1; then found+="${p} "; fi
+    done
+    if [[ -n "$found" ]]; then
+        diag_line WARN "Input daemons running" "${found}(these can grab or rewrite the mouse; stop them while testing)"
+        mouse_finding "daemon"
+    else
+        diag_line PASS "Input daemons" "no known remapper/grab daemon running"
+    fi
+    if keymapper_grab_active; then
+        diag_line FAIL "Toolkit keymapper" "keymap is ON: it holds an exclusive grab on keyboard+mouse (F12 or --mouse-fix releases it)"
+        mouse_finding "grab"
+    fi
+    if [[ -s "$EVDEV_STATE" ]]; then
+        diag_line WARN "evdev bridge" "host nodes bridged into Waydroid: $(tr '\n' ' ' <"$EVDEV_STATE")(--evdev-off removes them; a stale bridge can duplicate or steal input)"
+        mouse_finding "bridge"
+    fi
+    log_info "  Exclusive grabs by other programs cannot be listed from userspace; if clicks still vanish, close mappers/remappers and retest."
+
+    mw="$(prop_get persist.waydroid.multi_windows)"
+    ft="$(prop_get persist.waydroid.fake_touch)"
+    diag_line PASS "multi_windows" "${mw:-<unset: false>}"
+    diag_line PASS "fake_touch" "${ft:-<unset>}"
+    if [[ "$mw" == "true" ]]; then
+        diag_line WARN "multi_windows" "true: floating windows are a known source of wrong pointer focus and dropped drags; test with it off"
+        mouse_finding "multiwin"
+    fi
+    if [[ ",${ft}," != *",${PLAY_STORE_PKG},"* ]]; then
+        diag_line WARN "Play Store pointer mode" "${PLAY_STORE_PKG} gets a plain pointer; touch-only screens drop right-click and drag (--mouse-fix adds it to fake_touch, undo with --restore)"
+        mouse_finding "faketouch"
+    fi
+
+    if (( ! HAVE_ROOT )); then
+        diag_line WARN "Guest input" "sudo not available: /dev/input and dumpsys checks skipped"
+    else
+        refresh_session_state
+        if (( ! SESSION_RUNNING )); then
+            diag_line WARN "Guest input" "no running session/container: guest checks skipped"
+        else
+            v="$(gsh 'ls /dev/input 2>/dev/null' | grep -Ec '^event[0-9]+$' || true)"
+            diag_line PASS "Guest /dev/input" "${v:-0} event nodes"
+            devs="$(gsh 'dumpsys input' | sed -n 's/^  Device -\{0,1\}[0-9]*: //p' | sort -u)"
+            if [[ -n "$devs" ]]; then
+                diag_line PASS "Android input devices" "$(tr '\n' ',' <<<"$devs")"
+                if ! grep -Eqi 'mouse|pointer|touch' <<<"$devs"; then
+                    diag_line WARN "Pointer/touch device" "Android lists no mouse, pointer or touch device; restart the session"
+                    mouse_finding "nopointer"
+                fi
+            fi
+            cap="$(gsh 'dumpsys input' | grep -i 'PointerCapture' | head -n 3 | tr -s ' ' | tr '\n' ';')"
+            if grep -Eqi 'true|enabled|requested' <<<"$cap"; then
+                diag_line WARN "Pointer capture" "an app requested relative-mouse capture (${cap}); Waydroid delivers an absolute pointer, so camera rotation by mouse look cannot work there: use touch-drag mapping or a mapper"
+                mouse_finding "capture"
+            elif [[ -n "$cap" ]]; then
+                diag_line PASS "Pointer capture" "not requested (${cap})"
+            fi
+        fi
+    fi
+    mouse_adb_probe
+
+    if [[ " ${MOUSE_FINDINGS[*]:-} " == *" adbok "* && " ${MOUSE_FINDINGS[*]:-} " == *" faketouch "* ]]; then
+        log_info "  Reading: the guest accepts touch, so a mouse failing only in touch-only apps points at the host pointer -> touch translation (fake_touch), not at Android."
+    fi
+    if (( ${#MOUSE_FINDINGS[@]} == 0 )); then log_ok "  No mouse problem detected by these checks."; fi
+}
+
+release_toolkit_grab() {
+    keymapper_grab_active || return 0
+    if (( DRY_RUN )); then printf '  [DRY-RUN] %s ctl panic (releases the exclusive grab and every touch)\n' "$KEYMAPPER_BIN"; return 0; fi
+    if confirm "The toolkit keymapper holds an exclusive grab on your mouse. Switch it off now?"; then
+        timeout 4 "$KEYMAPPER_BIN" ctl panic >/dev/null 2>&1 && log_ok "Keymap switched off; the mouse is released." || log_warn "Could not reach the daemon; press F12 or stop it."
+    fi
+}
+
+run_mouse_fix() {
+    local ft="" mw="" new="" want="" item="" prev_ft="" ft_now=""
+    release_toolkit_grab
+    refresh_session_state
+    if (( ! SESSION_RUNNING )) && (( ! DRY_RUN )); then
+        ensure_session || return 1
+    fi
+    ft="$(prop_get persist.waydroid.fake_touch)"
+    mw="$(prop_get persist.waydroid.multi_windows)"
+    want="$PLAY_STORE_PKG"
+    [[ -n "$MOUSE_APP" ]] && want+=",${MOUSE_APP}"
+    new="$ft"
+    local IFS=,
+    for item in $want; do
+        [[ ",${new}," == *",${item},"* ]] || new="${new:+${new},}${item}"
+    done
+    unset IFS
+    printf '  fake_touch: "%s" -> "%s"   (mouse clicks/drags are delivered as touch for these packages)\n' "$ft" "$new"
+    [[ "$mw" == "true" ]] && printf '  multi_windows: true -> false (optional, asked separately)\n'
+    printf '  Assumption: the property takes a comma-separated package list; the read-back below confirms what was stored.\n'
+    if (( DRY_RUN )); then
+        printf '  [DRY-RUN] back up current values to %s\n' "${BACKUP_ROOT}/mouse.env"
+        printf '  [DRY-RUN] waydroid prop set persist.waydroid.fake_touch "%s"\n' "$new"
+        [[ "$mw" == "true" ]] && printf '  [DRY-RUN] waydroid prop set persist.waydroid.multi_windows false (if you agree)\n'
+        printf '  [DRY-RUN] then: waydroid session stop and reopen Waydroid for the props to apply\n'
+        return 0
+    fi
+    if [[ "$new" != "$ft" ]]; then
+        confirm "Apply the fake_touch list above? (backup is saved; undo with --restore)" || { log_warn "Declined."; return 2; }
+        mkdir -p -- "$BACKUP_ROOT" || return 1
+        MOUSE_STATE="${BACKUP_ROOT}/mouse.env"
+        if [[ ! -f "$MOUSE_STATE" ]]; then
+            { printf '# waydroid-toolkit mouse backup %s\n' "$(date +%Y%m%d-%H%M%S)"; printf 'fake_touch=%s\n' "$ft"; printf 'multi_windows=%s\n' "$mw"; } >"$MOUSE_STATE" || return 1
+            printf 'Backup written: %s\n' "$MOUSE_STATE"
+        else
+            printf 'Keeping the earlier backup as the restore point: %s\n' "$MOUSE_STATE"
+        fi
+        LAST_BACKUP="$MOUSE_STATE"
+        if ! timeout 15 waydroid prop set persist.waydroid.fake_touch "$new" >/dev/null 2>&1; then log_fail "waydroid prop set failed."; return 1; fi
+        ft_now="$(prop_get persist.waydroid.fake_touch)"
+        if [[ "$ft_now" == "$new" ]]; then log_ok "fake_touch is now: ${ft_now}"; MOUSE_CHANGED=1; else log_fail "Read-back mismatch: '${ft_now}'"; return 1; fi
+    else
+        log_info "fake_touch already contains the packages."
+    fi
+    if [[ "$mw" == "true" ]]; then
+        if confirm "Also turn multi_windows off while you test? (undo with --restore)"; then
+            mkdir -p -- "$BACKUP_ROOT"; MOUSE_STATE="${BACKUP_ROOT}/mouse.env"
+            if [[ ! -f "$MOUSE_STATE" ]]; then { printf 'fake_touch=%s\n' "$ft"; printf 'multi_windows=%s\n' "$mw"; } >"$MOUSE_STATE"; fi
+            timeout 15 waydroid prop set persist.waydroid.multi_windows false >/dev/null 2>&1 && { log_ok "multi_windows is now false"; MOUSE_CHANGED=1; } || log_warn "Could not set multi_windows."
+        fi
+    fi
+    log_info "Props apply after a session restart: run 'waydroid session stop', then open Waydroid again. Do it on the home screen, not during a match."
+    return 0
+}
+
+restore_mouse() {
+    # Put persist.waydroid.fake_touch / multi_windows back from mouse.env.
+    local prev_ft="" prev_mw=""
+    MOUSE_STATE="${BACKUP_ROOT}/mouse.env"
+    [[ -f "$MOUSE_STATE" ]] || return 3
+    prev_ft="$(mouse_state_get fake_touch)"; prev_mw="$(mouse_state_get multi_windows)"
+    printf 'Restoring mouse props from %s (fake_touch="%s", multi_windows="%s")\n' "$MOUSE_STATE" "$prev_ft" "$prev_mw"
+    timeout 15 waydroid prop set persist.waydroid.fake_touch "$prev_ft" >/dev/null 2>&1 || { printf 'Could not restore fake_touch.\n'; return 1; }
+    if [[ "$prev_mw" == "true" || "$prev_mw" == "false" ]]; then
+        timeout 15 waydroid prop set persist.waydroid.multi_windows "$prev_mw" >/dev/null 2>&1 || { printf 'Could not restore multi_windows.\n'; return 1; }
+    fi
+    printf 'Read-back: fake_touch="%s" multi_windows="%s"\n' "$(prop_get persist.waydroid.fake_touch)" "$(prop_get persist.waydroid.multi_windows)"
+    mv -f -- "$MOUSE_STATE" "${BACKUP_ROOT}/restored-mouse-$(date +%Y%m%d-%H%M%S).env" || true
+    MOUSE_RESTORED=1
+    return 0
+}
+
 print_plan() {
     log_info "Plan (nothing is changed in this mode):"
     log_info "  1. Back up the current values once to ${BACKUP_ROOT}/original.env (plus a timestamped copy)"
     log_info "  2. sudo waydroid shell -- settings put secure show_ime_with_hard_keyboard 0, then read the value back"
     log_info "  3. --disable-ime: sudo waydroid shell -- ime disable <id> for every enabled soft IME except default_input_method"
     log_info "  4. --restore re-applies the backed-up value (or deletes the key if it was unset) and runs ime enable for IMEs disabled here."
-    log_info "  persist.waydroid.* props, default_input_method, waydroid-net.sh, LXC_USE_NFT and /var/lib/waydroid/images/ are not touched."
+    log_info "  --mouse-fix: backup fake_touch/multi_windows to ${BACKUP_ROOT}/mouse.env, add ${PLAY_STORE_PKG}${MOUSE_APP:+,${MOUSE_APP}} to persist.waydroid.fake_touch, optionally multi_windows=false, release a toolkit keymapper grab. --restore reverts."
+    log_info "  persist.waydroid.* props (other than the --mouse-fix ones), default_input_method, waydroid-net.sh, LXC_USE_NFT and /var/lib/waydroid/images/ are not touched."
     log_info "  --paste: sudo waydroid shell -- input text '<host clipboard>' (ASCII only, max ${PASTE_MAX_CHARS} chars)."
 }
 menu_choice() {
-    # Prints one of: hide disable restore paste diagnose quit
+    # Prints one of: hide disable restore paste diagnose evdev-on evdev-off mouse-fix quit
     local reply=""
     while true; do
         {
@@ -730,9 +967,10 @@ menu_choice() {
             printf '  [5] Show diagnostics again\n'
             printf '  [6] Bridge host keyboard for key mappers like K2er (temporary)\n'
             printf '  [7] Remove the keyboard bridge\n'
+            printf '  [8] Fix mouse clicks/drags (Play Store, games)\n'
             printf '  [0] Done\n'
         } >&2
-        read -r -p "  Select an option [0-7]: " reply || { echo quit; return 0; }
+        read -r -p "  Select an option [0-8]: " reply || { echo quit; return 0; }
         case "$reply" in
             1) echo hide; return 0 ;;
             2) echo disable; return 0 ;;
@@ -741,22 +979,24 @@ menu_choice() {
             5) echo diagnose; return 0 ;;
             6) echo evdev-on; return 0 ;;
             7) echo evdev-off; return 0 ;;
+            8) echo mouse-fix; return 0 ;;
             0|q|Q) echo quit; return 0 ;;
-            *) printf "  Invalid selection: '%s'. Please enter a number from 0 to 7.\n" "$reply" >&2 ;;
+            *) printf "  Invalid selection: '%s'. Please enter a number from 0 to 8.\n" "$reply" >&2 ;;
         esac
     done
 }
 
 print_summary() {
-    # $1 = diagnosed|dry-run|applied|restored|pasted|nothing|failed
+    # $1 = diagnosed|dry-run|applied|restored|pasted|mouse|nothing|failed
     press_enter_to_continue "Press Enter to view summary..."
     printf '\n'
-    box_top "Keyboard & Clipboard Summary" "v${SCRIPT_VERSION}"
+    box_top "Keyboard, Clipboard & Mouse Summary" "v${SCRIPT_VERSION}"
     case "$1" in
         diagnosed) box_status_row "✔" "$C_GREEN" "Diagnosis complete: nothing was changed." ;;
         dry-run)   box_status_row "✔" "$C_GREEN" "Dry run complete: nothing was changed." ;;
         applied)   box_status_row "✔" "$C_GREEN" "Keyboard settings applied and verified by read-back." ;;
         restored)  box_status_row "✔" "$C_GREEN" "On-screen keyboard setting restored from backup." ;;
+        mouse)     box_status_row "✔" "$C_GREEN" "Mouse props updated; restart the Waydroid session to apply them." ;;
         pasted)    box_status_row "✔" "$C_GREEN" "Host clipboard typed into Android (${PASTED_CHARS} chars)." ;;
         nothing)   box_status_row "!" "$C_YELLOW" "No change made." ;;
         *)         box_status_row "✖" "$C_RED" "Not completed; see messages above." ;;
@@ -767,6 +1007,7 @@ print_summary() {
     box_row "          sudo waydroid shell -- ime list -s"
     box_row "Undo:     ./scripts/${SCRIPT_NAME} --restore"
     box_row "Clipboard: ./scripts/${SCRIPT_NAME} --paste"
+    box_row "Mouse:    ./scripts/${SCRIPT_NAME} --diagnose  |  --mouse-fix"
     box_bottom
 }
 
@@ -796,9 +1037,19 @@ run_disable_ime() {
     run_with_spinner "Disabling extra soft IMEs" disable_extra_imes
 }
 run_restore() {
+    local kb=0 ms=0 rc=0
+    [[ -f "${BACKUP_ROOT}/original.env" ]] && kb=1
+    [[ -f "${BACKUP_ROOT}/mouse.env" ]] && ms=1
+    if (( ! kb && ! ms )); then log_info "No backups in ${BACKUP_ROOT}; nothing to restore."; return 2; fi
     need_guest || return 1
-    confirm "Restore the on-screen keyboard setting from the latest backup?" || { log_warn "Declined."; return 2; }
-    run_with_spinner "Restoring show_ime_with_hard_keyboard" restore_virtual_keyboard
+    confirm "Restore keyboard/IME and mouse settings from the latest backups?" || { log_warn "Declined."; return 2; }
+    if (( kb )); then run_with_spinner "Restoring show_ime_with_hard_keyboard" restore_virtual_keyboard || rc=1; fi
+    if (( ms )); then run_with_spinner "Restoring mouse props" restore_mouse || rc=1; fi
+    return "$rc"
+}
+
+run_mouse() {
+    run_mouse_fix
 }
 
 run_paste() {
@@ -819,6 +1070,9 @@ main() {
             --restore)    RESTORE=1 ;;
             --disable-ime) DISABLE_IME=1 ;;
             --paste)      PASTE=1 ;;
+            --mouse-fix)  MOUSE_FIX=1 ;;
+            --mouse-app)  (( $# >= 2 )) || { printf 'Option --mouse-app requires a package name.\n' >&2; exit 2; }
+                          MOUSE_APP="$2"; shift ;;
             --evdev-on)   EVDEV_ON=1 ;;
             --evdev-off)  EVDEV_OFF=1 ;;
             --yes|-y|--non-interactive) ASSUME_YES=1 ;;
@@ -830,14 +1084,18 @@ main() {
         shift
     done
     if (( $# > 0 )); then printf 'Unexpected argument: %s\n' "$1" >&2; usage >&2; exit 2; fi
-    if (( DIAGNOSE_ONLY + RESTORE + PASTE + DISABLE_IME + EVDEV_ON + EVDEV_OFF > 1 )); then
-        printf 'Choose only one of --diagnose, --restore, --paste, --disable-ime, --evdev-on, --evdev-off.\n' >&2; exit 2
+    if (( DIAGNOSE_ONLY + RESTORE + PASTE + DISABLE_IME + EVDEV_ON + EVDEV_OFF + MOUSE_FIX > 1 )); then
+        printf 'Choose only one of --diagnose, --restore, --paste, --disable-ime, --evdev-on, --evdev-off, --mouse-fix.\n' >&2; exit 2
     fi
+    if [[ -n "$MOUSE_APP" ]] && ! valid_pkg "$MOUSE_APP"; then printf "Invalid package name '%s'.\n" "$MOUSE_APP" >&2; exit 2; fi
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         printf 'Do not run this script as root or with sudo.\n' >&2
         exit 1
     fi
     command -v waydroid >/dev/null 2>&1 || { printf 'waydroid is not installed.\n' >&2; exit 1; }
+    # Earlier versions kept state in .../input; carry it over once (the old copy is left in place).
+    local old_state="${BACKUP_ROOT%/input-fix}/input"
+    if (( ! DRY_RUN && ! DIAGNOSE_ONLY )) && [[ -d "$old_state" && ! -e "$BACKUP_ROOT" ]]; then cp -a -- "$old_state" "$BACKUP_ROOT" 2>/dev/null || true; fi
 
     local mode="menu"
     if (( DIAGNOSE_ONLY )); then mode="diagnose"; MODE_DESCRIPTION="diagnose mode  ·  read-only"
@@ -846,15 +1104,16 @@ main() {
     elif (( EVDEV_ON )); then mode="evdev-on"; MODE_DESCRIPTION="evdev-on mode  ·  expose host keyboard to key mappers"
     elif (( EVDEV_OFF )); then mode="evdev-off"; MODE_DESCRIPTION="evdev-off mode  ·  remove keyboard bridge"
     elif (( DISABLE_IME )); then mode="disable-ime"; MODE_DESCRIPTION="disable-ime mode  ·  hide keyboard + extra soft IMEs"
+    elif (( MOUSE_FIX )); then mode="mouse-fix"; MODE_DESCRIPTION="mouse-fix mode  ·  fake_touch for touch-only apps"; (( DRY_RUN )) && MODE_DESCRIPTION+="  ·  dry run"
     elif (( DRY_RUN )); then mode="dry-run"; MODE_DESCRIPTION="dry-run mode  ·  nothing will be changed"
-    else MODE_DESCRIPTION="keyboard & clipboard integration"; fi
+    else MODE_DESCRIPTION="keyboard, clipboard & mouse integration"; fi
     TOTAL_STEPS=4
 
     setup_traps
     ui_init
     ui_play_banner_animation
     printf '\n'
-    box_top "Waydroid Keyboard & Clipboard" "v${SCRIPT_VERSION}"
+    box_top "Waydroid Keyboard, Clipboard & Mouse" "v${SCRIPT_VERSION}"
     box_row "${BOOT_OS:-Linux} · ${BOOT_DISPLAY:-No display} · ${MODE_DESCRIPTION}"
     box_bottom
 
@@ -865,6 +1124,7 @@ main() {
     if (( ! DRY_RUN )); then acquire_root; fi
     diagnose_guest
     diagnose_clipboard
+    diagnose_mouse
 
     local rc=0 pick=""
     case "$mode" in
@@ -892,6 +1152,10 @@ main() {
             step_begin "Bridging keyboard"
             run_evdev_on || rc=$?
             ;;
+        mouse-fix)
+            step_begin "Fixing mouse"
+            run_mouse || rc=$?
+            ;;
         evdev-off)
             step_begin "Removing keyboard bridge"
             run_evdev_off || rc=$?
@@ -917,7 +1181,8 @@ main() {
                         disable)  run_disable_ime || rc=$?; [[ $rc -eq 0 ]] && break ;;
                         restore)  run_restore || rc=$?; [[ $rc -eq 0 ]] && break ;;
                         paste)    run_paste || rc=$?; [[ $rc -eq 0 ]] && break ;;
-                        diagnose) diagnose_guest; diagnose_clipboard ;;
+                        diagnose) diagnose_guest; diagnose_clipboard; diagnose_mouse ;;
+                        mouse-fix) run_mouse || rc=$?; [[ $rc -eq 0 ]] && break ;;
                         evdev-on)  run_evdev_on || rc=$?; [[ $rc -eq 0 ]] && break ;;
                         evdev-off) run_evdev_off || rc=$?; [[ $rc -eq 0 ]] && break ;;
                         quit)     rc=2; break ;;
@@ -931,8 +1196,10 @@ main() {
     step_begin "Summarizing"
     if (( rc == 2 )); then print_summary "nothing"; return 0; fi
     if (( rc != 0 )); then print_summary "failed"; exit 1; fi
+    if (( DRY_RUN )); then print_summary "dry-run"; return 0; fi
     if (( CHANGED_IME || DISABLED_IMES )); then print_summary "applied"
-    elif (( RESTORED_IME )); then print_summary "restored"
+    elif (( MOUSE_CHANGED )); then print_summary "mouse"
+    elif (( RESTORED_IME || MOUSE_RESTORED )); then print_summary "restored"
     elif (( PASTED_CHARS > 0 )); then print_summary "pasted"
     else print_summary "nothing"; fi
     return 0
