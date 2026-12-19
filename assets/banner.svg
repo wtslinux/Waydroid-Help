@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="t d">
+  <title id="t">Waydroid Toolkit</title>
+  <desc id="d">Pure-Bash toolkit to install, repair and tune Waydroid on Linux</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#10261f"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#3ddc84"/>
+      <stop offset="1" stop-color="#22b8cf"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="300" rx="18" fill="url(#bg)"/>
+  <g opacity="0.12" stroke="#3ddc84" stroke-width="1">
+    <path d="M0 60H1200M0 120H1200M0 180H1200M0 240H1200"/>
+    <path d="M100 0V300M300 0V300M500 0V300M700 0V300M900 0V300M1100 0V300"/>
+  </g>
+  <!-- stylised droid -->
+  <g transform="translate(110 78)" fill="none" stroke="url(#accent)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 74a64 64 0 0 1 128 0z" fill="#3ddc84" fill-opacity="0.15"/>
+    <path d="M22 8l-14-18M106 8l14-18"/>
+    <rect x="0" y="86" width="128" height="86" rx="14" fill="#3ddc84" fill-opacity="0.08"/>
+  </g>
+  <circle cx="152" cy="132" r="7" fill="#3ddc84"/>
+  <circle cx="198" cy="132" r="7" fill="#3ddc84"/>
+  <text x="290" y="140" font-family="'JetBrains Mono','DejaVu Sans Mono','Fira Code',monospace" font-size="72" font-weight="700" fill="#e8f5ee">Waydroid <tspan fill="url(#accent)">Toolkit</tspan></text>
+  <text x="292" y="190" font-family="'DejaVu Sans','Helvetica Neue',Arial,sans-serif" font-size="26" fill="#9db8ac">Install, repair and tune Waydroid on Linux. Pure Bash.</text>
+  <g font-family="'DejaVu Sans Mono',monospace" font-size="18" fill="#6f9a88">
+    <text x="292" y="236">repair · wireless adb · multi-window · shortcuts · overlay root</text>
+  </g>
+  <rect x="0" y="288" width="1200" height="12" fill="url(#accent)" opacity="0.8"/>
+</svg>

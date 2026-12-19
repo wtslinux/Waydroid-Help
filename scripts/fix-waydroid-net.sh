@@ -38,6 +38,8 @@ fi
 # shellcheck source=../lib/ui.sh
 source "$UI_LIB"
 
+SUDO_REASON="install packages, load modules, and manage services"
+
 SERVICE_NAME="waydroid-container.service"
 WAYDROID_NET_SCRIPT="/usr/lib/waydroid/data/scripts/waydroid-net.sh"
 NET_SCRIPT_BAK="${WAYDROID_NET_SCRIPT}.bak"
@@ -49,6 +51,7 @@ IP_TABLES_MODULES=("nf_tables" "ip_tables" "iptable_nat" "iptable_filter" "iptab
 DRY_RUN=0
 RESTORE_MODE=0
 VERIFY_ONLY=0
+DIAGNOSE_ONLY=0
 ASSUME_YES=0
 NO_ANIM="${NO_ANIM:-0}"
 UI_NO_ALT_SCREEN=1
@@ -63,10 +66,6 @@ NET_MODULES_PERSIST=()
 IPTABLES_BACKEND="unknown"
 IPTABLES_SCRIPT_BACKEND="unknown"
 LEGACY_TABLE_PATTERN="iptables.*\(legacy\): can't initialize iptables table"
-
-module_loaded() {
-    [[ -d "/sys/module/$1" ]]
-}
 
 module_available() {
     local mod="$1"
@@ -274,29 +273,6 @@ persist_kernel_modules() {
     return 0
 }
 
-ensure_sudo() {
-    if ! command -v sudo >/dev/null 2>&1; then
-        log_fail "sudo is required to install packages, load modules, and manage services."
-        exit 1
-    fi
-    if sudo -n true 2>/dev/null; then
-        return 0
-    fi
-    log_info "Requesting sudo privileges (you may be prompted for your password)..."
-    if ! sudo -v; then
-        log_fail "sudo authentication failed or was cancelled."
-        exit 1
-    fi
-}
-
-service_is_enabled() {
-    systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null
-}
-
-service_is_active() {
-    systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
-}
-
 nft_dropin_is_set() {
     [[ -f "$NFT_DROPIN_PATH" ]] \
         && grep -Eq '^[[:space:]]*Environment="?LXC_USE_NFT=true"?' "$NFT_DROPIN_PATH" 2>/dev/null
@@ -453,6 +429,97 @@ waydroid_net_reset() {
     return "$rc"
 }
 
+# ---------------------------------------------------------------------------
+# DNS port conflict (another resolver such as AdGuardHome/Pi-hole/unbound
+# bound to *:53 prevents waydroid-net.sh's dnsmasq from binding 192.168.240.1)
+# ---------------------------------------------------------------------------
+
+DNS_CONFLICT_DESC=""
+WAYDROID_LXC_ADDR="192.168.240.1"
+DNS_PORT_PATCH_MARK="--port=0"
+
+net_script_has_dns_patch() {
+    [[ -r "$WAYDROID_NET_SCRIPT" ]] && grep -q -- "$DNS_PORT_PATCH_MARK" "$WAYDROID_NET_SCRIPT" 2>/dev/null
+}
+
+detect_dns_conflict() {
+    # Sets DNS_CONFLICT_DESC and returns 0 when a non-waydroid process holds
+    # port 53 on a wildcard address or on the Waydroid bridge address.
+    DNS_CONFLICT_DESC=""
+    command -v ss >/dev/null 2>&1 || return 1
+    local out="" line="" local_addr="" proc="" wpid=""
+    if sudo -n true 2>/dev/null; then
+        out="$(sudo ss -H -lntup 2>/dev/null || true)"
+    else
+        out="$(ss -H -lntup 2>/dev/null || true)"
+    fi
+    wpid="$(cat /run/waydroid-lxc/dnsmasq.pid 2>/dev/null || true)"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        local_addr="$(awk '{print $5}' <<<"$line")"
+        case "$local_addr" in
+            "*:53"|"0.0.0.0:53"|"[::]:53"|"${WAYDROID_LXC_ADDR}:53") ;;
+            *) continue ;;
+        esac
+        if [[ -n "$wpid" && "$line" == *"pid=${wpid},"* ]]; then
+            continue
+        fi
+        proc="$(grep -oE '\("[^"]+",pid=[0-9]+' <<<"$line" | head -n1 | sed -E 's/^\("//; s/",pid=/ pid=/' || true)"
+        DNS_CONFLICT_DESC="${local_addr} held by ${proc:-an unknown process (run with sudo to identify)}"
+        return 0
+    done <<<"$out"
+    return 1
+}
+
+apply_dns_port_workaround() {
+    # Make the Waydroid dnsmasq DHCP-only (--port=0) and hand out
+    # 192.168.240.1 as DNS. The conflicting wildcard-bound resolver already
+    # answers on that address, so Android keeps working DNS.
+    [[ -f "$WAYDROID_NET_SCRIPT" ]] || { log_fail "Packaged script missing: ${WAYDROID_NET_SCRIPT}"; return 1; }
+    if net_script_has_dns_patch; then
+        log_info "waydroid-net.sh already runs dnsmasq DHCP-only (${DNS_PORT_PATCH_MARK})."
+        return 0
+    fi
+    if ! grep -q -- '--strict-order --bind-interfaces' "$WAYDROID_NET_SCRIPT"; then
+        log_fail "Unexpected waydroid-net.sh layout (dnsmasq line not found); not patching."
+        return 1
+    fi
+    ensure_sudo
+    backup_net_script || true
+    sudo sed -i 's|--strict-order --bind-interfaces|--strict-order --port=0 --dhcp-option=option:dns-server,${LXC_ADDR} --bind-interfaces|' \
+        "$WAYDROID_NET_SCRIPT" || { log_fail "Could not patch ${WAYDROID_NET_SCRIPT}."; return 1; }
+    if ! net_script_has_dns_patch; then
+        log_fail "Patch did not apply to ${WAYDROID_NET_SCRIPT}."
+        return 1
+    fi
+    log_ok "Patched ${WAYDROID_NET_SCRIPT}: dnsmasq is DHCP-only, DNS served by the existing resolver on ${WAYDROID_LXC_ADDR}."
+    log_info "Undo anytime: ${SCRIPT_NAME} --restore (a package upgrade also resets it)."
+    return 0
+}
+
+offer_dns_port_workaround() {
+    # Returns 0 when the network came up after the workaround.
+    detect_dns_conflict || return 1
+    log_warn "DNS port conflict: ${DNS_CONFLICT_DESC}"
+    log_info "Waydroid's dnsmasq cannot bind ${WAYDROID_LXC_ADDR}:53 while that service listens on all addresses."
+    if net_script_has_dns_patch; then
+        log_warn "Workaround already applied but port 53 is still contended; check the listener above."
+        return 1
+    fi
+    if (( DRY_RUN )); then
+        log_info "[DRY-RUN] would patch waydroid-net.sh to run dnsmasq with --port=0 (DHCP only)."
+        return 1
+    fi
+    confirm "Patch waydroid-net.sh so dnsmasq only does DHCP and your existing resolver handles DNS (reversible via --restore)?" || return 1
+    apply_dns_port_workaround || return 1
+    if run_with_spinner "Resetting Waydroid network (waydroid-net.sh stop -> start)" waydroid_net_reset; then
+        NETWORK_READY=1
+        log_ok "Waydroid network is up with the DNS-port workaround."
+        return 0
+    fi
+    return 1
+}
+
 probe_waydroid_network() {
     # Returns 0 when `waydroid-net.sh start` succeeds (directly or after a
     # safe stop -> start reset). Prints diagnostics and returns 1 otherwise.
@@ -490,6 +557,12 @@ probe_waydroid_network() {
     detect_legacy_table_error "$probe_log" || detect_legacy_table_error "$diag_log" || true
     if [[ "$NET_FAILURE_KIND" == "legacy-table" ]]; then
         log_fail "Root cause: ${NET_FAILURE_REASON}"
+    fi
+
+    if grep -q 'Address already in use' "$probe_log" "$diag_log" 2>/dev/null; then
+        if offer_dns_port_workaround; then
+            return 0
+        fi
     fi
 
     log_info "Retrying with a safe network reset: sudo ${WAYDROID_NET_SCRIPT} stop, then ${exact_cmd} ..."
@@ -579,13 +652,10 @@ verify_bridge_nat() {
     local line=""
     if command -v ip >/dev/null 2>&1; then
         if ip link show "$WAYDROID_BRIDGE" >/dev/null 2>&1; then
-            printf '  %s %s
-' "$(badge_styled PASS)" "bridge ${WAYDROID_BRIDGE} present"
-            ip -brief addr show "$WAYDROID_BRIDGE" 2>/dev/null | while IFS= read -r line; do printf '    %s
-' "$line"; done || true
+            printf '  %s %s\n' "$(badge_styled PASS)" "bridge ${WAYDROID_BRIDGE} present"
+            ip -brief addr show "$WAYDROID_BRIDGE" 2>/dev/null | while IFS= read -r line; do printf '    %s\n' "$line"; done || true
         else
-            printf '  %s %s
-' "$(badge_styled FAIL)" "bridge ${WAYDROID_BRIDGE} missing"
+            printf '  %s %s\n' "$(badge_styled FAIL)" "bridge ${WAYDROID_BRIDGE} missing"
             return 1
         fi
     else
@@ -595,28 +665,507 @@ verify_bridge_nat() {
     if command -v nft >/dev/null 2>&1; then
         ensure_sudo
         if sudo nft list ruleset >/dev/null 2>&1; then
-            printf '  %s %s
-' "$(badge_styled PASS)" "sudo nft list ruleset succeeds"
-            sudo nft list ruleset 2>/dev/null | head -n 30 | while IFS= read -r line; do printf '    %s
-' "$line"; done || true
+            printf '  %s %s\n' "$(badge_styled PASS)" "sudo nft list ruleset succeeds"
+            sudo nft list ruleset 2>/dev/null | head -n 30 | while IFS= read -r line; do printf '    %s\n' "$line"; done || true
         else
-            printf '  %s %s
-' "$(badge_styled FAIL)" "sudo nft list ruleset failed"
+            printf '  %s %s\n' "$(badge_styled FAIL)" "sudo nft list ruleset failed"
             return 1
         fi
     fi
     if [[ -f /run/waydroid-lxc/network_up ]]; then
-        printf '  %s %s
-' "$(badge_styled PASS)" "waydroid-net runtime marker network_up present"
+        printf '  %s %s\n' "$(badge_styled PASS)" "waydroid-net runtime marker network_up present"
     else
         log_warn "waydroid-net runtime marker /run/waydroid-lxc/network_up absent."
     fi
     if command -v ss >/dev/null 2>&1; then
         log_info "DNS/DHCP listeners (ss -lntu, ports 53/67):"
-        ss -lntu 2>/dev/null | grep -E ':(53|67)([[:space:]]|$)' | while IFS= read -r line; do printf '    %s
-' "$line"; done || true
+        ss -lntu 2>/dev/null | grep -E ':(53|67)([[:space:]]|$)' | while IFS= read -r line; do printf '    %s\n' "$line"; done || true
     fi
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Guest internet: IP forwarding, NAT and firewall conflicts
+# ---------------------------------------------------------------------------
+# Typical symptom: Waydroid gets a DHCP lease and can ping the host, but
+# Google Play hangs on "Checking info" / "Connect to a network". The usual
+# cause is a firewall FORWARD policy of DROP (Docker, UFW) that never accepts
+# traffic from waydroid0, or a missing MASQUERADE rule.
+
+WAYDROID_SUBNET="192.168.240.0/24"
+WAYDROID_ADDR="192.168.240.1"
+NET_STATE_DIR="/var/lib/waydroid/.toolkit-net"
+FWD_HELPER_DIR="/usr/local/lib/waydroid-toolkit"
+FWD_HELPER="${FWD_HELPER_DIR}/waydroid-forward.sh"
+FWD_DROPIN="/etc/systemd/system/${SERVICE_NAME}.d/toolkit-forward.conf"
+SYSCTL_CONF="/etc/sysctl.d/99-waydroid-forward.conf"
+UFW_MANIFEST="${NET_STATE_DIR}/ufw-rules"
+DNS_FALLBACK_SERVERS="1.1.1.1,8.8.8.8"
+
+NET_FINDINGS=()
+UPLINK_IF=""
+UPLINK_MTU=""
+DOCKER_ACTIVE=0
+FORWARD_DROP_CHAINS=""
+GUEST_CHECKED=0
+GUEST_IP=""
+GUEST_PING_IP=0
+GUEST_PING_DNS=0
+GUEST_VALIDATED=0
+
+diag_line() {
+    printf '  %s %s: %s\n' "$(badge_styled "$1")" "$2" "$3"
+}
+
+net_add_finding() { NET_FINDINGS+=("$1"); }
+
+net_has_finding() {
+    local f=""
+    for f in "${NET_FINDINGS[@]:-}"; do
+        [[ "$f" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+rsudo() { sudo -n "$@"; }
+
+root_ok() { sudo -n true 2>/dev/null; }
+
+guest_sh() {
+    # Run a shell snippet inside the Android container (waydroid shell needs root).
+    rsudo timeout 25 waydroid shell -- sh -c "$1" 2>&1 | tr -d '\r'
+}
+
+ping_ok() {
+    # Reads ping output on stdin; succeeds when at least one reply arrived.
+    grep -Eq '[1-9][0-9]* (packets )?received'
+}
+
+session_running() {
+    local st=""
+    st="$(timeout 8 waydroid status 2>&1 || true)"
+    grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st" && grep -Eq '^Container:[[:space:]]*RUNNING' <<<"$st"
+}
+
+internet_diagnose_host() {
+    log_step "Host: routing, forwarding, bridge, firewall"
+    NET_FINDINGS=()
+    UPLINK_IF="$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' || true)"
+    if [[ -n "$UPLINK_IF" ]]; then
+        UPLINK_MTU="$(cat "/sys/class/net/${UPLINK_IF}/mtu" 2>/dev/null || true)"
+        diag_line PASS "Default route" "via ${UPLINK_IF} (mtu ${UPLINK_MTU:-?})"
+    else
+        diag_line FAIL "Default route" "none: the host itself has no uplink"
+        net_add_finding NO_UPLINK
+    fi
+
+    local fwd=""
+    fwd="$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo "?")"
+    if [[ "$fwd" == "1" ]]; then
+        diag_line PASS "net.ipv4.ip_forward" "1"
+    else
+        diag_line FAIL "net.ipv4.ip_forward" "${fwd} (forwarding disabled)"
+        net_add_finding IPFWD_OFF
+    fi
+
+    if ip link show "$WAYDROID_BRIDGE" >/dev/null 2>&1; then
+        local state="" addr=""
+        state="$(cat "/sys/class/net/${WAYDROID_BRIDGE}/operstate" 2>/dev/null || echo unknown)"
+        addr="$(ip -4 -o addr show "$WAYDROID_BRIDGE" 2>/dev/null | awk '{print $4}' | head -n 1 || true)"
+        if [[ "$addr" == "${WAYDROID_ADDR}/24" ]]; then
+            diag_line PASS "${WAYDROID_BRIDGE}" "${addr}, state ${state}"
+        else
+            diag_line FAIL "${WAYDROID_BRIDGE}" "address '${addr:-none}' (expected ${WAYDROID_ADDR}/24), state ${state}"
+            net_add_finding BRIDGE_BAD
+        fi
+    else
+        diag_line FAIL "${WAYDROID_BRIDGE}" "bridge missing (start the container / run the network probe)"
+        net_add_finding BRIDGE_BAD
+    fi
+
+    if service_is_active; then
+        diag_line PASS "Service" "${SERVICE_NAME} active"
+    else
+        diag_line WARN "Service" "${SERVICE_NAME} not active"
+    fi
+
+    if (( UPLINK_MTU > 0 )) 2>/dev/null && (( UPLINK_MTU < 1500 )); then
+        diag_line WARN "Uplink MTU" "${UPLINK_MTU} < 1500: TLS handshakes can stall unless the guest MTU matches"
+        net_add_finding MTU_LOW
+    fi
+    if ip -br link 2>/dev/null | grep -Eq '^(tailscale|wg|tun|ppp|zt)[^ ]* '; then
+        diag_line WARN "VPN interface" "present: policy routing may bypass waydroid NAT (check 'ip rule')"
+    fi
+
+    DOCKER_ACTIVE=0
+    systemctl is-active --quiet docker 2>/dev/null && DOCKER_ACTIVE=1
+    if ! root_ok; then
+        diag_line WARN "Firewall" "sudo not available: NAT/forward rules not inspected (re-run from a terminal so sudo can prompt)"
+        return 0
+    fi
+
+    local ruleset=""
+    ruleset="$(rsudo nft list ruleset 2>/dev/null || true)"
+    FORWARD_DROP_CHAINS="$(awk '
+        /^table / { t = $2 " " $3 }
+        /^[[:space:]]*chain / { c = $2 }
+        /hook forward/ && /policy drop/ { printf "%s/%s ", t, c }' <<<"$ruleset" || true)"
+    local legacy_fwd=""
+    legacy_fwd="$(rsudo iptables-legacy -S FORWARD 2>/dev/null | head -n 1 || true)"
+    [[ "$legacy_fwd" == "-P FORWARD DROP" ]] && FORWARD_DROP_CHAINS+="legacy/FORWARD "
+    if [[ -n "${FORWARD_DROP_CHAINS// /}" ]]; then
+        diag_line WARN "FORWARD policy" "DROP in: ${FORWARD_DROP_CHAINS}"
+        net_add_finding FORWARD_DROP
+    else
+        diag_line PASS "FORWARD policy" "no chain drops forwarded traffic by default"
+    fi
+
+    local nat_hits=0
+    grep -Eq "masquerade" <<<"$ruleset" && grep -q "${WAYDROID_SUBNET%/*}" <<<"$ruleset" && nat_hits=1
+    rsudo iptables-legacy -t nat -S POSTROUTING 2>/dev/null | grep -q "${WAYDROID_SUBNET}.*MASQUERADE" && nat_hits=1
+    rsudo iptables -t nat -S POSTROUTING 2>/dev/null | grep -q "${WAYDROID_SUBNET}.*MASQUERADE" && nat_hits=1
+    if (( nat_hits )); then
+        diag_line PASS "NAT" "MASQUERADE for ${WAYDROID_SUBNET} present"
+    else
+        diag_line FAIL "NAT" "no MASQUERADE rule for ${WAYDROID_SUBNET} (nft or iptables)"
+        net_add_finding NO_NAT
+    fi
+    if (( DOCKER_ACTIVE )); then
+        if rsudo iptables -S DOCKER-USER 2>/dev/null | grep -q "$WAYDROID_BRIDGE"; then
+            diag_line PASS "Docker" "DOCKER-USER already accepts ${WAYDROID_BRIDGE}"
+        else
+            diag_line WARN "Docker" "running; its FORWARD policy blocks ${WAYDROID_BRIDGE} (no DOCKER-USER accept)"
+            net_add_finding DOCKER_BLOCK
+        fi
+    fi
+    if command -v ufw >/dev/null 2>&1; then
+        local ufw_out=""
+        ufw_out="$(rsudo ufw status verbose 2>/dev/null || true)"
+        if grep -q '^Status: active' <<<"$ufw_out"; then
+            if grep -q "$WAYDROID_BRIDGE" <<<"$ufw_out"; then
+                diag_line PASS "UFW" "active, has ${WAYDROID_BRIDGE} rules"
+            elif grep -Eq 'Default:.*(deny|disabled|reject) \(routed\)' <<<"$ufw_out"; then
+                diag_line WARN "UFW" "active; routed (forwarded) traffic is denied by default"
+                net_add_finding UFW_ROUTE_BLOCK
+            else
+                diag_line PASS "UFW" "active; routed traffic allowed"
+            fi
+        else
+            diag_line PASS "UFW" "inactive"
+        fi
+    fi
+}
+
+internet_diagnose_guest() {
+    log_step "Guest (waydroid shell): address, route, reachability, DNS"
+    GUEST_CHECKED=0; GUEST_IP=""; GUEST_PING_IP=0; GUEST_PING_DNS=0; GUEST_VALIDATED=0
+    if ! root_ok; then
+        diag_line WARN "Guest" "sudo not available: guest checks skipped"
+        return 0
+    fi
+    if ! session_running; then
+        diag_line WARN "Guest" "no running Waydroid session: start it (waydroid show-full-ui) and re-run"
+        net_add_finding NO_SESSION
+        return 0
+    fi
+    GUEST_CHECKED=1
+    local out=""
+    out="$(guest_sh 'ip -4 -o addr show eth0' || true)"
+    GUEST_IP="$(awk '/inet /{print $4; exit}' <<<"$out")"
+    if [[ -n "$GUEST_IP" ]]; then
+        diag_line PASS "Guest address" "eth0 ${GUEST_IP}"
+    else
+        diag_line FAIL "Guest address" "eth0 has no IPv4 address (DHCP not reaching the container)"
+        net_add_finding GUEST_NO_IP
+    fi
+    out="$(guest_sh 'ip route' || true)"
+    if grep -q '^default' <<<"$out"; then
+        diag_line PASS "Guest route" "$(grep -m1 '^default' <<<"$out")"
+    else
+        diag_line FAIL "Guest route" "no default route"
+        net_add_finding GUEST_NO_ROUTE
+    fi
+    if guest_sh 'ping -c 2 -W 3 1.1.1.1' | ping_ok; then
+        GUEST_PING_IP=1
+        diag_line PASS "Ping 1.1.1.1" "reachable"
+    else
+        diag_line FAIL "Ping 1.1.1.1" "no reply: guest traffic is not being forwarded/NATed"
+        net_add_finding GUEST_NO_INTERNET
+    fi
+    if guest_sh 'ping -c 2 -W 3 8.8.8.8' | ping_ok; then
+        diag_line PASS "Ping 8.8.8.8" "reachable"
+    else
+        diag_line FAIL "Ping 8.8.8.8" "no reply"
+    fi
+    if guest_sh 'ping -c 1 -W 4 google.com' | ping_ok; then
+        GUEST_PING_DNS=1
+        diag_line PASS "DNS (google.com)" "resolves and replies"
+    else
+        diag_line FAIL "DNS (google.com)" "name resolution or reply failed"
+        (( GUEST_PING_IP )) && net_add_finding GUEST_DNS_FAIL
+    fi
+    out="$(guest_sh 'getprop net.dns1; getprop net.dns2; settings get global private_dns_mode; settings get global captive_portal_mode' || true)"
+    diag_line PASS "Guest DNS props" "$(tr '\n' ' ' <<<"$out")(dns1 dns2 private_dns captive_portal)"
+    if guest_sh 'dumpsys connectivity' | grep -q 'VALIDATED'; then
+        GUEST_VALIDATED=1
+        diag_line PASS "Android validation" "network VALIDATED (Google Play connectivity check passes)"
+    else
+        diag_line WARN "Android validation" "network not VALIDATED (Play shows 'Connect to a network')"
+    fi
+}
+
+internet_diagnose_log() {
+    # waydroid.log hints: did start_nftables/start_iptables run, any errors?
+    log_step "Logs"
+    if [[ -r /var/lib/waydroid/waydroid.log ]]; then
+        local errs=""
+        errs="$(grep -E -i 'iptables|nft|dnsmasq|Failed to setup|already in use' /var/lib/waydroid/waydroid.log 2>/dev/null | tail -n 3 || true)"
+        if [[ -n "$errs" ]]; then
+            diag_line WARN "waydroid.log" "recent network lines:"
+            while IFS= read -r line; do printf '      %s\n' "$line"; done <<<"$errs"
+        else
+            diag_line PASS "waydroid.log" "no network errors logged"
+        fi
+    fi
+    if [[ -r "$WAYDROID_NET_SCRIPT" ]]; then
+        local backend="iptables-legacy (packaged default)"
+        grep -q 'LXC_USE_NFT="true"' "$WAYDROID_NET_SCRIPT" 2>/dev/null && backend="nftables"
+        nft_dropin_is_set && backend="nftables (drop-in LXC_USE_NFT=true)"
+        diag_line PASS "waydroid-net.sh" "NAT backend: ${backend}"
+    fi
+}
+
+internet_verdict() {
+    log_step "Verdict"
+    if (( GUEST_CHECKED )) && (( GUEST_PING_IP )) && (( GUEST_PING_DNS )); then
+        log_ok "Guest has working internet and DNS; nothing to fix."
+        return 0
+    fi
+    local shown=0 c=""
+    for c in IPFWD_OFF BRIDGE_BAD NO_NAT FORWARD_DROP DOCKER_BLOCK UFW_ROUTE_BLOCK GUEST_NO_IP GUEST_NO_ROUTE GUEST_DNS_FAIL MTU_LOW; do
+        net_has_finding "$c" || continue
+        shown=1
+        case "$c" in
+            IPFWD_OFF)       log_warn "Cause: IPv4 forwarding is disabled." ;;
+            BRIDGE_BAD)      log_warn "Cause: ${WAYDROID_BRIDGE} is missing or has the wrong address." ;;
+            NO_NAT)          log_warn "Cause: no MASQUERADE rule for ${WAYDROID_SUBNET}." ;;
+            FORWARD_DROP)    log_warn "Cause: a FORWARD chain drops by default (${FORWARD_DROP_CHAINS})." ;;
+            DOCKER_BLOCK)    log_warn "Cause: Docker's FORWARD policy blocks ${WAYDROID_BRIDGE}; DOCKER-USER has no accept rule." ;;
+            UFW_ROUTE_BLOCK) log_warn "Cause: UFW denies routed traffic and has no ${WAYDROID_BRIDGE} rule." ;;
+            GUEST_NO_IP)     log_warn "Cause: the guest got no DHCP lease." ;;
+            GUEST_NO_ROUTE)  log_warn "Cause: the guest has no default route." ;;
+            GUEST_DNS_FAIL)  log_warn "Cause: IP works but DNS fails (resolver on ${WAYDROID_ADDR} unreachable/blocked)." ;;
+            MTU_LOW)         log_warn "Possible cause: uplink MTU ${UPLINK_MTU} is below the guest MTU." ;;
+        esac
+    done
+    (( shown )) || log_warn "No single cause identified; see the checks above."
+    return 1
+}
+
+internet_diagnose() {
+    internet_diagnose_host
+    internet_diagnose_guest
+    internet_diagnose_log
+    internet_verdict || true
+}
+
+# --- fixes -----------------------------------------------------------------
+
+write_forward_helper() {
+    # $1 = destination path, $2 = want_nat (0/1), $3 = want_docker (0/1)
+    {
+        printf '#!/bin/sh\n# Managed by waydroid-toolkit (fix-waydroid-net.sh). Undo: fix-waydroid-net.sh --restore\n'
+        printf 'WANT_NAT=%s\nWANT_DOCKER=%s\nBR=%s\nNET=%s\n' "$2" "$3" "$WAYDROID_BRIDGE" "$WAYDROID_SUBNET"
+        cat <<'BODY'
+IPT="$(command -v iptables)"
+apply() {
+    sysctl -qw net.ipv4.ip_forward=1 2>/dev/null || true
+    if [ "$WANT_NAT" = 1 ] && command -v nft >/dev/null 2>&1; then
+        nft delete table ip waydroid_toolkit 2>/dev/null || true
+        nft -f - <<NFT
+table ip waydroid_toolkit {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr $NET oifname != "$BR" masquerade
+    }
+}
+NFT
+    fi
+    if [ "$WANT_DOCKER" = 1 ] && [ -n "$IPT" ] && $IPT -n -L DOCKER-USER >/dev/null 2>&1; then
+        $IPT -C DOCKER-USER -i "$BR" -j ACCEPT 2>/dev/null || $IPT -I DOCKER-USER 1 -i "$BR" -j ACCEPT
+        $IPT -C DOCKER-USER -o "$BR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+            || $IPT -I DOCKER-USER 1 -o "$BR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    fi
+}
+remove() {
+    nft delete table ip waydroid_toolkit 2>/dev/null || true
+    if [ -n "$IPT" ] && $IPT -n -L DOCKER-USER >/dev/null 2>&1; then
+        while $IPT -D DOCKER-USER -i "$BR" -j ACCEPT 2>/dev/null; do :; done
+        while $IPT -D DOCKER-USER -o "$BR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+    fi
+}
+case "$1" in
+    remove) remove ;;
+    *) apply ;;
+esac
+exit 0
+BODY
+    } >"$1"
+}
+
+install_forward_fix() {
+    # $1 = want_nat, $2 = want_docker. Installs helper + systemd drop-in, applies now.
+    local tmp="" stamp=""
+    ensure_tmp_dir || return 1
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    tmp="${TMP_DIR}/waydroid-forward.sh"
+    write_forward_helper "$tmp" "$1" "$2" || return 1
+    sudo install -d -m 0755 "$NET_STATE_DIR" "$FWD_HELPER_DIR" "$(dirname "$FWD_DROPIN")" || return 1
+    sudo install -m 0755 -o root -g root -- "$tmp" "$FWD_HELPER" || return 1
+    printf '[Unit]\nAfter=docker.service ufw.service\n\n[Service]\nExecStartPost=-%s apply\n' "$FWD_HELPER" >"${TMP_DIR}/forward.conf"
+    sudo install -m 0644 -o root -g root -- "${TMP_DIR}/forward.conf" "$FWD_DROPIN" || return 1
+    printf '%s helper installed (nat=%s docker=%s)\n' "$stamp" "$1" "$2" | sudo tee -a "${NET_STATE_DIR}/changes.log" >/dev/null || true
+    sudo systemctl daemon-reload || return 1
+    sudo "$FWD_HELPER" apply || return 1
+    return 0
+}
+
+apply_ufw_rules() {
+    local rule="" added=0
+    ensure_sudo
+    sudo install -d -m 0755 "$NET_STATE_DIR" || return 1
+    for rule in "route allow in on ${WAYDROID_BRIDGE}" "route allow out on ${WAYDROID_BRIDGE}" "allow in on ${WAYDROID_BRIDGE}"; do
+        # shellcheck disable=SC2086
+        if sudo ufw $rule >/dev/null 2>&1; then
+            grep -qxF "$rule" "$UFW_MANIFEST" 2>/dev/null || printf '%s\n' "$rule" | sudo tee -a "$UFW_MANIFEST" >/dev/null
+            added=$(( added + 1 ))
+        else
+            log_warn "ufw ${rule} failed"
+        fi
+    done
+    (( added > 0 ))
+}
+
+enable_ip_forward() {
+    sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null || return 1
+    if ! grep -rqsE '^[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=[[:space:]]*1' /etc/sysctl.conf /etc/sysctl.d /usr/lib/sysctl.d 2>/dev/null; then
+        if confirm "Persist net.ipv4.ip_forward=1 in ${SYSCTL_CONF}?"; then
+            printf 'net.ipv4.ip_forward = 1\n' | sudo tee "$SYSCTL_CONF" >/dev/null || return 1
+            log_ok "Persisted in ${SYSCTL_CONF}."
+        fi
+    fi
+    return 0
+}
+
+patch_net_script_dhcp_option() {
+    # $1 = marker that proves the option is already present, $2 = sed program
+    [[ -f "$WAYDROID_NET_SCRIPT" ]] || return 1
+    grep -q -- "$1" "$WAYDROID_NET_SCRIPT" 2>/dev/null && return 0
+    backup_net_script || true
+    sudo sed -i "$2" "$WAYDROID_NET_SCRIPT" || return 1
+    grep -q -- "$1" "$WAYDROID_NET_SCRIPT"
+}
+
+apply_dns_fallback() {
+    # Keep the host resolver first; append public resolvers for when it is unreachable.
+    if grep -q 'option:dns-server,' "$WAYDROID_NET_SCRIPT" 2>/dev/null; then
+        patch_net_script_dhcp_option "dns-server,\${LXC_ADDR},${DNS_FALLBACK_SERVERS}" \
+            "s|option:dns-server,\${LXC_ADDR}\([^,]\)|option:dns-server,\${LXC_ADDR},${DNS_FALLBACK_SERVERS}\1|"
+    else
+        patch_net_script_dhcp_option "dns-server,\${LXC_ADDR},${DNS_FALLBACK_SERVERS}" \
+            "s|--bind-interfaces|--dhcp-option=option:dns-server,\${LXC_ADDR},${DNS_FALLBACK_SERVERS} --bind-interfaces|"
+    fi
+}
+
+apply_mtu_option() {
+    patch_net_script_dhcp_option "option:mtu,${UPLINK_MTU}" \
+        "s|--bind-interfaces|--dhcp-option=option:mtu,${UPLINK_MTU} --bind-interfaces|"
+}
+
+remove_internet_fix() {
+    # Undo everything internet_fix installed (used by --restore).
+    local changed=0 rule=""
+    if [[ -x "$FWD_HELPER" ]]; then
+        sudo "$FWD_HELPER" remove >/dev/null 2>&1 || true
+        sudo rm -f -- "$FWD_HELPER" && changed=1
+        sudo rmdir --ignore-fail-on-non-empty "$FWD_HELPER_DIR" 2>/dev/null || true
+    fi
+    if [[ -f "$FWD_DROPIN" ]]; then
+        sudo rm -f -- "$FWD_DROPIN" && changed=1
+    fi
+    if [[ -f "$SYSCTL_CONF" ]]; then
+        sudo rm -f -- "$SYSCTL_CONF" && changed=1
+    fi
+    if sudo test -f "$UFW_MANIFEST" 2>/dev/null; then
+        while IFS= read -r rule; do
+            [[ -n "$rule" ]] || continue
+            # shellcheck disable=SC2086
+            sudo ufw delete $rule >/dev/null 2>&1 || true
+        done < <(sudo cat "$UFW_MANIFEST")
+        sudo rm -f -- "$UFW_MANIFEST" && changed=1
+    fi
+    (( changed )) && log_ok "Removed forwarding helper, drop-in, sysctl file and UFW rules added by this toolkit."
+    return 0
+}
+
+internet_fix() {
+    # Applies fixes for the diagnosed findings, each behind a confirmation.
+    local want_nat=0 want_docker=0 restart_needed=0 did=0
+    ensure_sudo
+    net_has_finding IPFWD_OFF && {
+        if confirm "Enable IPv4 forwarding now (sysctl -w net.ipv4.ip_forward=1)?"; then
+            enable_ip_forward && did=1 || log_fail "Could not enable forwarding."
+        fi
+    }
+    net_has_finding NO_NAT && want_nat=1
+    net_has_finding DOCKER_BLOCK && want_docker=1
+    if (( want_nat || want_docker )); then
+        local what=""
+        (( want_nat )) && what+="a MASQUERADE rule (nft table 'waydroid_toolkit'), "
+        (( want_docker )) && what+="DOCKER-USER accept rules for ${WAYDROID_BRIDGE}, "
+        log_info "Plan: install ${what%, } via ${FWD_HELPER} and a drop-in (${FWD_DROPIN}) so they re-apply on every container start."
+        if confirm "Apply this forwarding/NAT fix? (undo: --restore)"; then
+            run_with_spinner "Installing forwarding/NAT fix" install_forward_fix "$want_nat" "$want_docker" && did=1 \
+                || log_fail "Forwarding fix failed."
+        fi
+    elif net_has_finding FORWARD_DROP && ! net_has_finding UFW_ROUTE_BLOCK && (( GUEST_CHECKED )) && ! (( GUEST_PING_IP )); then
+        if confirm "A FORWARD chain drops by default and the guest has no internet. Install accept rules for ${WAYDROID_BRIDGE} (Docker chain if present)?"; then
+            run_with_spinner "Installing forwarding fix" install_forward_fix 0 1 && did=1 || log_fail "Forwarding fix failed."
+        fi
+    fi
+    if net_has_finding UFW_ROUTE_BLOCK; then
+        if confirm "UFW denies routed traffic. Add 'ufw route allow in/out on ${WAYDROID_BRIDGE}' and 'ufw allow in on ${WAYDROID_BRIDGE}'?"; then
+            run_with_spinner "Adding UFW rules for ${WAYDROID_BRIDGE}" apply_ufw_rules && did=1 || log_fail "UFW rules failed."
+        fi
+    fi
+    if net_has_finding GUEST_DNS_FAIL; then
+        if confirm "Hand out ${DNS_FALLBACK_SERVERS} as fallback DNS after the host resolver (patches waydroid-net.sh; needs a container restart)?"; then
+            apply_dns_fallback && restart_needed=1 && did=1 || log_fail "Could not patch DNS options."
+        fi
+    fi
+    if net_has_finding MTU_LOW; then
+        if confirm "Advertise MTU ${UPLINK_MTU} to the guest (patches waydroid-net.sh; needs a container restart)?"; then
+            apply_mtu_option && restart_needed=1 && did=1 || log_fail "Could not patch MTU option."
+        fi
+    fi
+    if (( restart_needed )); then
+        if confirm "Restart ${SERVICE_NAME} now to apply the DHCP option changes? (stops the Waydroid session)"; then
+            timeout 20 waydroid session stop >/dev/null 2>&1 || true
+            run_with_spinner "Restarting ${SERVICE_NAME}" restart_waydroid_container_service || log_fail "Restart failed."
+        fi
+    fi
+    (( did )) || log_info "No fix was applied."
+    return 0
+}
+
+internet_verify_after_fix() {
+    log_step "Re-testing guest internet"
+    if ! session_running; then
+        log_warn "Start Waydroid (waydroid show-full-ui), wait ~30 s, then run: ./scripts/${SCRIPT_NAME} --diagnose"
+        return 0
+    fi
+    internet_diagnose_guest
+    (( GUEST_PING_IP && GUEST_PING_DNS ))
 }
 
 # ---------------------------------------------------------------------------
@@ -643,22 +1192,28 @@ diagnose_report() {
     for mod in "${IP_TABLES_MODULES[@]}"; do
         state="$(net_module_state "$mod")"
         case "$state" in
-            ready)       printf '  %s module %s
-' "$(badge_styled PASS)" "$mod" ;;
-            needs-load)  printf '  %s module %s (loadable, not loaded)
-' "$(badge_styled WARN)" "$mod" ;;
-            *)           printf '  %s module %s (UNAVAILABLE)
-' "$(badge_styled FAIL)" "$mod" ;;
+            ready)       printf '  %s module %s\n' "$(badge_styled PASS)" "$mod" ;;
+            needs-load)  printf '  %s module %s (loadable, not loaded)\n' "$(badge_styled WARN)" "$mod" ;;
+            *)           printf '  %s module %s (UNAVAILABLE)\n' "$(badge_styled FAIL)" "$mod" ;;
         esac
     done
     if (( DRY_RUN )); then
         log_info "sudo nft list ruleset check skipped in dry-run (requires sudo)."
+    elif (( DIAGNOSE_ONLY )) && ! root_ok && [[ ! -t 0 ]]; then
+        log_info "sudo nft list ruleset check skipped (no terminal for a sudo prompt)."
     else
         ensure_sudo
         if nft_ruleset_ok; then
             log_ok "sudo nft list ruleset succeeds."
         else
             log_warn "sudo nft list ruleset did not succeed."
+        fi
+    fi
+    if (( ! DRY_RUN )) && detect_dns_conflict; then
+        if net_script_has_dns_patch; then
+            log_info "DNS port 53 contended (${DNS_CONFLICT_DESC}); DHCP-only workaround already applied."
+        else
+            log_warn "DNS port conflict: ${DNS_CONFLICT_DESC} — blocks waydroid-net.sh's dnsmasq."
         fi
     fi
     if [[ -r /var/lib/waydroid/waydroid.log ]]; then
@@ -713,6 +1268,10 @@ print_fix_summary() {
         dry-run)
             box_status_row "✔" "$C_GREEN" "Dry run complete: nothing was changed."
             ;;
+        diagnosed)
+            box_status_row "✔" "$C_GREEN" "Diagnosis complete: nothing was changed."
+            box_row "Fix:  ./scripts/${SCRIPT_NAME}"
+            ;;
         restored)
             box_status_row "✔" "$C_GREEN" "Packaged script restored; NFT drop-in removed."
             box_row "Service was reloaded/restarted when applicable."
@@ -734,8 +1293,13 @@ from the core installer: iptables backend, kernel modules
 the LXC_USE_NFT systemd drop-in, waydroid-net.sh probe, and bridge/NAT checks.
 
 Options:
+  --diagnose      Read-only report of why the guest has no internet: host
+                  routing/forwarding/NAT/firewall and guest (waydroid shell)
+                  address, route, ping, DNS; prints the root cause
   --dry-run       Report diagnosis and planned repairs; change nothing
-  --restore       Restore waydroid-net.sh from .bak and remove the NFT drop-in
+  --restore       Restore waydroid-net.sh from .bak; remove the NFT drop-in,
+                  forwarding helper/drop-in, sysctl file and UFW rules added
+                  by this script
   --verify-only   Diagnose + probe + bridge/NAT verification; make no repairs
   --yes, -y, --non-interactive
                   Auto-confirm repair prompts; skip Enter pauses
@@ -752,6 +1316,7 @@ main() {
             --dry-run)     DRY_RUN=1 ;;
             --restore)     RESTORE_MODE=1 ;;
             --verify-only) VERIFY_ONLY=1 ;;
+            --diagnose)    DIAGNOSE_ONLY=1 ;;
             --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --no-anim)     NO_ANIM=1 ;;
             -h|--help)     usage; exit 0 ;;
@@ -778,6 +1343,8 @@ main() {
         MODE_DESCRIPTION="dry-run mode  ·  nothing will be changed"
     elif (( RESTORE_MODE )); then
         MODE_DESCRIPTION="restore mode  ·  packaged script + drop-in rollback"
+    elif (( DIAGNOSE_ONLY )); then
+        MODE_DESCRIPTION="diagnose mode  ·  read-only internet root-cause report"
     elif (( VERIFY_ONLY )); then
         MODE_DESCRIPTION="verify-only mode  ·  diagnose and probe, no repairs"
     elif (( ASSUME_YES )); then
@@ -798,6 +1365,17 @@ main() {
     step_begin "Diagnosing network and kernel state"
     diagnose_report
 
+    if (( DIAGNOSE_ONLY )); then
+        step_begin "Checking guest internet"
+        # Firewall rules and `waydroid shell` need root. Ask for it on a real
+        # terminal; otherwise carry on and report which checks were skipped.
+        if ! root_ok && [[ -t 0 ]]; then ensure_sudo; fi
+        internet_diagnose
+        step_begin "Summarizing diagnosis"
+        print_fix_summary "diagnosed"
+        return 0
+    fi
+
     if (( RESTORE_MODE )); then
         step_begin "Restoring packaged script and drop-in"
         ensure_sudo
@@ -810,6 +1388,7 @@ main() {
             sudo rm -f -- "$NFT_DROPIN_PATH" || { log_fail "Could not remove ${NFT_DROPIN_PATH}."; exit 1; }
             log_ok "Removed NFT drop-in: ${NFT_DROPIN_PATH}"
         fi
+        remove_internet_fix
         if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
             run_with_spinner "Reloading systemd and restarting ${SERVICE_NAME}" restart_waydroid_container_service || true
         fi
@@ -845,9 +1424,14 @@ main() {
         if (( ${#NET_MODULES_PERSIST[@]} > 4 )); then
             log_info "[DRY-RUN] persist autoload in ${MODULES_LOAD_CONF}: ${NET_MODULES_PERSIST[*]}"
         fi
+        if detect_dns_conflict && ! net_script_has_dns_patch; then
+            log_info "[DRY-RUN] DNS conflict (${DNS_CONFLICT_DESC}): offer to patch waydroid-net.sh with dnsmasq --port=0"
+        fi
         log_info "[DRY-RUN] create backup if missing: ${NET_SCRIPT_BAK}"
         log_info "[DRY-RUN] probe: sudo ${WAYDROID_NET_SCRIPT} start (with stop->start reset and NFT drop-in retry on legacy-table failure)"
         log_info "[DRY-RUN] verify bridge ${WAYDROID_BRIDGE} and NAT ruleset"
+        log_info "[DRY-RUN] then check guest internet (--diagnose) and offer: ip_forward, NAT, Docker/UFW forward accept rules, DNS fallback, MTU"
+        internet_diagnose_host
         step_begin "Summarizing dry run"
         print_fix_summary "dry-run"
         return 0
@@ -862,6 +1446,9 @@ main() {
     offer_nft_alternatives_switch
     load_and_persist_modules || { print_fix_summary "failed"; exit 1; }
     backup_net_script || true
+    if detect_dns_conflict && ! net_script_has_dns_patch; then
+        offer_dns_port_workaround || true
+    fi
     step_begin "Verifying network"
     ensure_sudo
     if ! probe_waydroid_network; then
@@ -871,6 +1458,13 @@ main() {
     if ! verify_bridge_nat; then
         print_fix_summary "failed"
         exit 1
+    fi
+    internet_diagnose
+    if ! internet_verdict >/dev/null 2>&1; then
+        internet_fix
+        if ! internet_verify_after_fix; then
+            log_warn "Guest internet is still not confirmed; see the checks above."
+        fi
     fi
     print_fix_summary "ok"
     return 0

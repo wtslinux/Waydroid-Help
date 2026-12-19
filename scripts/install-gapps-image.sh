@@ -1,29 +1,26 @@
 #!/usr/bin/env bash
 #
-# install-gapps-image.sh - provision the Google (GAPPS) or VANILLA Waydroid
-# system image, separately from the core installer (install-waydroid.sh).
+# install-gapps-image.sh - download/install the Google Play (GAPPS) Waydroid
+# system image (or VANILLA with --system VANILLA) via the official
+# `waydroid init`. Nothing proprietary is bundled; Waydroid fetches the image
+# from its own OTA servers.
 #
-# Recommended flow (default / --launch-ui): launch the Waydroid UI session
-# first and complete the first-launch image setup from inside Waydroid.
-# Script-driven alternative: --download runs the official
-# `waydroid init -s GAPPS` (or -s VANILLA) directly, downloading the image
-# from Waydroid's OTA servers. Nothing proprietary is bundled here; the
-# download is fetched by Waydroid itself. Switching an existing image
-# (--force-reinit / mismatched VANILLA) stops the service first and may
-# reset Android app data — always confirmed explicitly.
+# If the selected image is already installed the script says so and asks
+# whether to reinstall (explicit confirmation; stops the service; app data may
+# be reset) or leave. It never overwrites an installed image silently.
 #
-# Usage: ./scripts/install-gapps-image.sh [--launch-ui|--download]
-#        [--system GAPPS|VANILLA] [--force-reinit]
-#        [--check-only] [--yes] [--no-anim]
+# Android ID / Play certification lives in a separate script:
+#   ./scripts/register-gapps.sh
 #
-# Shared TUI helpers are sourced from ../lib/ui.sh (resolved from this
-# script's own location, so any working directory works).
+# Usage: ./scripts/install-gapps-image.sh [--system GAPPS|VANILLA]
+#        [--force-reinit] [--check-only] [--yes] [--no-anim]
+#   --download is accepted for compatibility (it is the only mode).
 #
 
 set -Eeuo pipefail
 
 SCRIPT_NAME="install-gapps-image.sh"
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="2.0.0"
 SYSTEM_TYPE=""
 MODE_DESCRIPTION=""
 
@@ -39,17 +36,12 @@ fi
 # shellcheck source=../lib/ui.sh
 source "$UI_LIB"
 
+SUDO_REASON="run 'waydroid init' and manage the service"
 SERVICE_NAME="waydroid-container.service"
 WAYDROID_CFG="${WAYDROID_CFG:-/var/lib/waydroid/waydroid.cfg}"
-REGISTRATION_URL="https://www.google.com/android/uncertified/"
-PLAY_CERT_CMD="$(cat <<'EOF'
-waydroid shell -- sh -c "sqlite3 /data/data/*/*/gservices.db 'select * from main where name = \"android_id\";'"
-EOF
-)"
+WAYDROID_VAR_DIR="${WAYDROID_VAR_DIR:-/var/lib/waydroid}"
 
 SYSTEM_TYPE="GAPPS"
-SYSTEM_FLAG_GIVEN=0
-DOWNLOAD_MODE=0
 FORCE_REINIT=0
 CHECK_ONLY=0
 ASSUME_YES=0
@@ -60,55 +52,31 @@ INSTALLED=0
 CURRENT_IMAGE_TYPE="NONE"
 CFG_EXISTS=0
 INITIALIZED=0
-UI_STARTED_SESSION=0
-UI_PREEXISTING_SESSION=0
-UI_PID=""
-UI_LOG=""
-ANDROID_ID=""
-CERT_STATUS="not queried"
 
 usage() {
     cat <<EOF
 ${C_BOLD:-}Usage:${C_RESET:-} ./scripts/${SCRIPT_NAME} [OPTIONS]
 
-Provision the Waydroid system image (GAPPS default, or VANILLA).
-
-Modes:
-  --launch-ui     Recommended: launch Waydroid UI and finish image setup
-                  from inside the first-launch flow (this is the default)
-  --download      Script-driven: run 'sudo waydroid init -s <TYPE>' directly
-                  (downloads ~1+ GB from Waydroid OTA; -f when switching)
+Install the Google Play (GAPPS) Waydroid image via 'sudo waydroid init'
+(~1+ GB download from Waydroid OTA). If it is already installed you are asked
+whether to reinstall or leave it untouched.
 
 Options:
   --system TYPE   Image to provision: GAPPS (default) or VANILLA
-  --force-reinit  Force 'waydroid init -s <TYPE> -f' (stops service; may reset data)
-  --check-only    Report install/image/service/session state; change nothing
+  --force-reinit  Reinstall even if the image is already present (stops the
+                  service; Android app data may be reset)
+  --check-only    Report install/image/service state; change nothing
   --yes, -y, --non-interactive
-                  Auto-confirm download/switch prompts; skip Enter pauses
-  --no-anim       Disable animations/spinners/cursor control (static UI)
+                  Auto-confirm prompts; an installed image is only replaced
+                  when --force-reinit is also given
+  --no-anim       Disable animations/spinners (static UI)
   -h, --help      Show this help and exit
 
-After GAPPS is running, register its android_id for Play Protect with:
-  ./scripts/play-register.sh
-(registration itself is manual; nothing is submitted automatically)
+Next step after installing GAPPS: ./scripts/register-gapps.sh
+(queries the Android ID and guides Play Protect registration)
 
-Exit codes: 0 success, 1 state/download failure, 2 usage error, 130 interrupted.
+Exit codes: 0 success/left unchanged, 1 failure, 2 usage error, 130 interrupted.
 EOF
-}
-
-ensure_sudo() {
-    if ! command -v sudo >/dev/null 2>&1; then
-        log_fail "sudo is required to run 'waydroid init' and manage the service."
-        exit 1
-    fi
-    if sudo -n true 2>/dev/null; then
-        return 0
-    fi
-    log_info "Requesting sudo privileges (you may be prompted for your password)..."
-    if ! sudo -v; then
-        log_fail "sudo authentication failed or was cancelled."
-        exit 1
-    fi
 }
 
 parse_image_type() {
@@ -131,25 +99,9 @@ parse_image_type() {
 
 waydroid_initialized() {
     [[ -f "$WAYDROID_CFG" \
-        && -d /var/lib/waydroid/rootfs \
-        && -f /var/lib/waydroid/images/system.img \
-        && -f /var/lib/waydroid/images/vendor.img ]]
-}
-
-service_is_enabled() {
-    systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null
-}
-
-service_is_active() {
-    systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
-}
-
-session_status_text() {
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 5 waydroid status 2>&1 || true
-    else
-        waydroid status 2>&1 || true
-    fi
+        && -d "${WAYDROID_VAR_DIR}/rootfs" \
+        && -f "${WAYDROID_VAR_DIR}/images/system.img" \
+        && -f "${WAYDROID_VAR_DIR}/images/vendor.img" ]]
 }
 
 status_line() {
@@ -169,15 +121,13 @@ check_state() {
     [[ -f "$WAYDROID_CFG" ]] && CFG_EXISTS=1
     CURRENT_IMAGE_TYPE="$(parse_image_type)"
     INITIALIZED=0
-    if waydroid_initialized; then
-        INITIALIZED=1
-    fi
+    waydroid_initialized && INITIALIZED=1
     if (( INITIALIZED )); then
-        status_line PASS "Image" "initialized (${CURRENT_IMAGE_TYPE})"
+        status_line PASS "Image" "installed (${CURRENT_IMAGE_TYPE})"
     elif (( CFG_EXISTS )); then
         status_line WARN "Image" "config present (${CURRENT_IMAGE_TYPE}), images incomplete"
     else
-        status_line WARN "Image" "not initialized (no waydroid.cfg)"
+        status_line WARN "Image" "not installed (no waydroid.cfg)"
     fi
 
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
@@ -192,260 +142,114 @@ check_state() {
     else
         status_line WARN "Service" "systemd not detected"
     fi
-
-    local st=""
-    st="$(session_status_text)"
-    if grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st"; then
-        status_line PASS "Session" "RUNNING"
-    elif grep -Eq '^Session:' <<<"$st"; then
-        status_line WARN "Session" "STOPPED"
-    else
-        status_line WARN "Session" "unknown"
-    fi
 }
 
-stop_ui_session() {
-    if (( UI_STARTED_SESSION != 1 )); then
+already_installed_choice() {
+    # Prints the user's decision: reinstall | leave. Line-based, loops on bad input.
+    local line=""
+    if (( ASSUME_YES )); then
+        if (( FORCE_REINIT )); then printf 'reinstall'; else printf 'leave'; fi
         return 0
     fi
-    UI_STARTED_SESSION=0
-    timeout 10 waydroid session stop >/dev/null 2>&1 || true
-    if [[ -n "${UI_PID:-}" ]]; then
-        if kill -0 "$UI_PID" 2>/dev/null; then
-            kill "$UI_PID" >/dev/null 2>&1 || true
-        fi
-        wait "$UI_PID" 2>/dev/null || true
-        UI_PID=""
-    fi
-    return 0
-}
-
-installer_cleanup_hook() {
-    stop_ui_session || true
-}
-
-start_ui_session() {
-    # Launches Waydroid UI in the background and waits for a RUNNING session.
-    # A pre-existing session is reused and left running.
-    local st=""
-    st="$(session_status_text)"
-    if grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st"; then
-        UI_PREEXISTING_SESSION=1
-        log_info "A Waydroid session is already running; it will be left as-is."
-        return 0
-    fi
-    ensure_tmp_dir || return 1
-    UI_LOG="${TMP_DIR}/show-full-ui.log"
-    : > "$UI_LOG" || true
-    printf 'Launching Waydroid UI: waydroid show-full-ui (output: %s)\n' "$UI_LOG"
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --signal=TERM 1800 waydroid show-full-ui >"$UI_LOG" 2>&1 &
-    else
-        waydroid show-full-ui >"$UI_LOG" 2>&1 &
-    fi
-    UI_PID=$!
-    UI_STARTED_SESSION=1
-    local attempt=0
-    for (( attempt = 1; attempt <= 30; attempt++ )); do
-        st="$(session_status_text)"
-        if grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st" \
-            && grep -Eq '^Container:[[:space:]]*RUNNING' <<<"$st"; then
+    while true; do
+        {
+            printf '\n'
+            box_top "Image already installed" ""
+            box_row "Google Play / GApps image is already installed."
+            box_row "Reinstalling stops the service and may reset app data."
+            box_divider
+            box_row "[1] Reinstall the ${SYSTEM_TYPE} image (asks to confirm)"
+            box_row "[0] Leave it as is / return to the menu"
+            box_bottom
+        } >&2
+        if ! read -r -p "  Select: " line; then
+            printf 'leave'
             return 0
         fi
-        if ! kill -0 "$UI_PID" 2>/dev/null; then
-            printf 'waydroid show-full-ui exited before the session became RUNNING.\n'
-            [[ -s "$UI_LOG" ]] && cat "$UI_LOG"
+        line="$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')"
+        case "$line" in
+            1) printf 'reinstall'; return 0 ;;
+            0) printf 'leave'; return 0 ;;
+            *)
+                log_warn "Invalid selection: '${line}'. Please enter a valid option from the menu." >&2
+                press_enter_to_continue "Press Enter to return to the menu..." >&2
+                ;;
+        esac
+    done
+}
+
+stop_for_reinit() {
+    ensure_sudo
+    if command -v waydroid >/dev/null 2>&1; then
+        timeout 10 waydroid session stop >/dev/null 2>&1 || true
+    fi
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        run_with_spinner "Stopping ${SERVICE_NAME} before re-initialization" \
+            sudo systemctl stop "$SERVICE_NAME" || {
+            log_fail "Could not stop ${SERVICE_NAME}; refusing to re-initialize."
             return 1
-        fi
-        sleep 2
-    done
-    printf 'Timed out waiting for the Waydroid session to become RUNNING.\n'
-    return 1
-}
-
-query_android_id() {
-    ANDROID_ID=""
-    local attempt=1 out="" line="" candidate="" found=""
-    for (( attempt = 1; attempt <= 2; attempt++ )); do
-        out="$(timeout 15 waydroid shell -- sh -c "sqlite3 /data/data/*/*/gservices.db 'select * from main where name = \"android_id\";'" 2>&1 || true)"
-        printf 'Attempt %d output: %s\n' "$attempt" "${out:-<empty>}"
-        while IFS= read -r line; do
-            candidate="${line##*|}"
-            candidate="$(printf '%s' "$candidate" | tr -d ' \t\r\"' || true)"
-            if [[ "$candidate" =~ ^[0-9a-fA-F]{16}$ ]]; then
-                found="$candidate"
-                break
-            fi
-        done <<<"$out"
-        if [[ -z "$found" ]]; then
-            found="$(printf '%s' "$out" | grep -oE '[0-9a-fA-F]{16}' | head -n 1 || true)"
-        fi
-        if [[ "$found" =~ ^[0-9a-fA-F]{16}$ ]]; then
-            ANDROID_ID="${found,,}"
-            CERT_STATUS="ok"
-            return 0
-        fi
-        if (( attempt == 1 )); then
-            sleep 2
-        fi
-    done
-    CERT_STATUS="unavailable"
-    return 1
-}
-
-print_cert_guidance() {
-    printf '\n'
-    box_top "Google Play Certification" "v${SCRIPT_VERSION}"
-    if [[ "$SYSTEM_TYPE" == "GAPPS" && "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
-        if [[ "${CERT_STATUS:-}" == "ok" && -n "$ANDROID_ID" ]]; then
-            box_row "ENTER THIS CODE -> ${ANDROID_ID}"
-        else
-            box_row "Android ID query unavailable (sqlite3/DB may not be ready)."
-            box_row "Manual command:"
-            box_row "$PLAY_CERT_CMD"
-        fi
-        box_row "Register at: ${REGISTRATION_URL}"
-        box_row "1. Paste the code and submit the form (manual step)."
-        box_row "2. Wait a few minutes, then: waydroid session stop"
-        box_row "3. Relaunch: waydroid show-full-ui (open Play Store)"
-        box_divider
-        box_row "Helper: ./scripts/play-register.sh"
-    else
-        box_row "No GAPPS android_id to register for ${CURRENT_IMAGE_TYPE}."
-        box_row "Run with GAPPS, then: ./scripts/play-register.sh"
+        }
     fi
-    box_bottom
-}
-
-print_summary() {
-    # $1 = ok|already|check-only|failed
-    press_enter_to_continue "Press Enter to view summary..."
-    printf '\n'
-    box_top "Google Image Summary" "v${SCRIPT_VERSION}"
-    case "$1" in
-        ok)
-            box_status_row "✔" "$C_GREEN" "Image ready: ${CURRENT_IMAGE_TYPE} (selected ${SYSTEM_TYPE})"
-            ;;
-        already)
-            box_status_row "✔" "$C_GREEN" "Already provisioned: ${CURRENT_IMAGE_TYPE}"
-            ;;
-        check-only)
-            box_status_row "✔" "$C_GREEN" "Check-only complete: nothing was changed."
-            ;;
-        *)
-            box_status_row "✖" "$C_RED" "Image setup incomplete; see errors above."
-            ;;
-    esac
-    box_divider
-    box_row "Launch anytime:  waydroid show-full-ui"
-    if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
-        box_row "Certify Play Store:  ./scripts/play-register.sh"
-    else
-        box_row "Want Google Apps?  ./scripts/${SCRIPT_NAME} --download"
-    fi
-    box_bottom
 }
 
 download_image() {
-    local need_force=0
-    if (( FORCE_REINIT )); then
-        need_force=1
-        log_warn "--force-reinit: replacing existing image (${CURRENT_IMAGE_TYPE}) with ${SYSTEM_TYPE}; Android app data may be reset."
-    elif (( CFG_EXISTS )) && [[ "$CURRENT_IMAGE_TYPE" != "$SYSTEM_TYPE" ]]; then
-        log_warn "Existing image is ${CURRENT_IMAGE_TYPE}, but ${SYSTEM_TYPE} was selected."
-        log_warn "Switching stops ${SERVICE_NAME}, runs 'sudo waydroid init -s ${SYSTEM_TYPE} -f', and may reset Android app data."
-        if ! confirm "Switch to ${SYSTEM_TYPE} now? Existing app data may be reset."; then
-            log_warn "Switch declined; keeping ${CURRENT_IMAGE_TYPE}."
-            return 2
-        fi
-        need_force=1
-    fi
-
-    if (( need_force )); then
+    # $1 = 1 to force (-f). Returns 0 ok, 1 failure, 2 declined.
+    local force="${1:-0}"
+    if (( force )); then
+        log_warn "Replacing ${CURRENT_IMAGE_TYPE} image with ${SYSTEM_TYPE}; Android app data may be reset."
+        confirm "Reinstall the ${SYSTEM_TYPE} image now? App data may be reset." || { log_warn "Declined; image unchanged."; return 2; }
+        stop_for_reinit || return 1
         ensure_sudo
-        if command -v waydroid >/dev/null 2>&1; then
-            timeout 10 waydroid session stop >/dev/null 2>&1 || true
-            UI_STARTED_SESSION=0
-        fi
-        if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-            if ! run_with_spinner "Stopping ${SERVICE_NAME} before re-initialization" \
-                sudo systemctl stop "$SERVICE_NAME"; then
-                log_fail "Could not stop ${SERVICE_NAME}; refusing to force re-initialize."
-                return 1
-            fi
-        fi
-        ensure_sudo
-        if ! run_with_spinner "Downloading ${SYSTEM_TYPE} image (force)" \
-            sudo waydroid init -s "$SYSTEM_TYPE" -f; then
-            log_fail "waydroid init -s ${SYSTEM_TYPE} -f failed. Check network access to ota.waydro.id/SourceForge."
-            return 1
-        fi
+        run_with_spinner "Downloading ${SYSTEM_TYPE} image (force)" \
+            sudo waydroid init -s "$SYSTEM_TYPE" -f || { log_fail "waydroid init -s ${SYSTEM_TYPE} -f failed. Check network access to ota.waydro.id/SourceForge."; return 1; }
     else
-        log_info "Downloading the official ${SYSTEM_TYPE} image via Waydroid (nothing is bundled here): sudo waydroid init -s ${SYSTEM_TYPE}"
-        if ! confirm "Download official Waydroid ${SYSTEM_TYPE} images (~1+ GB) now?"; then
-            log_warn "Download declined. Re-run with --download when ready."
-            return 2
-        fi
+        log_info "Downloads the official ${SYSTEM_TYPE} image via Waydroid: sudo waydroid init -s ${SYSTEM_TYPE}"
+        confirm "Download official Waydroid ${SYSTEM_TYPE} images (~1+ GB) now?" || { log_warn "Download declined; nothing changed."; return 2; }
         ensure_sudo
-        if ! run_with_spinner "Downloading ${SYSTEM_TYPE} image" \
-            sudo waydroid init -s "$SYSTEM_TYPE"; then
-            log_fail "waydroid init -s ${SYSTEM_TYPE} failed. Check network access to ota.waydro.id/SourceForge."
-            return 1
-        fi
+        run_with_spinner "Downloading ${SYSTEM_TYPE} image" \
+            sudo waydroid init -s "$SYSTEM_TYPE" || { log_fail "waydroid init -s ${SYSTEM_TYPE} failed. Check network access to ota.waydro.id/SourceForge."; return 1; }
     fi
 
     if ! waydroid_initialized; then
-        log_fail "waydroid init finished but images/config are incomplete under /var/lib/waydroid."
+        log_fail "waydroid init finished but images/config are incomplete under ${WAYDROID_VAR_DIR}."
         return 1
     fi
     CURRENT_IMAGE_TYPE="$(parse_image_type)"
+    INITIALIZED=1
     if [[ "$CURRENT_IMAGE_TYPE" == "$SYSTEM_TYPE" ]]; then
         log_ok "Verified waydroid.cfg image type: ${CURRENT_IMAGE_TYPE}."
     else
         log_warn "waydroid.cfg reports '${CURRENT_IMAGE_TYPE}' instead of '${SYSTEM_TYPE}'."
     fi
-    INITIALIZED=1
     return 0
 }
 
-launch_flow() {
-    # Recommended flow: bring the UI up, let the user finish setup inside it,
-    # then verify + (for GAPPS) query the certification ID before stopping
-    # only a session this script started.
-    if ! run_with_spinner "Launching Waydroid UI (waydroid show-full-ui)" start_ui_session; then
-        log_fail "Could not start a Waydroid session. Inspect: waydroid status; waydroid log"
-        log_info "Networking broken? Run: ./scripts/fix-waydroid-net.sh"
-        stop_ui_session || true
-        return 1
-    fi
-    log_ok "Waydroid UI session is RUNNING."
-    if [[ "$CURRENT_IMAGE_TYPE" != "$SYSTEM_TYPE" ]]; then
-        printf '\n'
-        log_info "In the Waydroid window, complete first-launch setup now."
-        log_info "If prompted for the image type, choose ${SYSTEM_TYPE} (for Google Play Store choose GAPPS)."
-        log_info "Alternatively close the UI and re-run this script with --download."
-    fi
-    press_enter_to_continue "Press Enter when setup is done (a session started by this script will then be stopped)..."
-    CURRENT_IMAGE_TYPE="$(parse_image_type)"
+print_summary() {
+    # $1 = installed|already|declined|check-only|failed
+    press_enter_to_continue "Press Enter to view summary..."
+    printf '\n'
+    box_top "Google Image Summary" "v${SCRIPT_VERSION}"
+    case "$1" in
+        installed)  box_status_row "✔" "$C_GREEN" "Image installed: ${CURRENT_IMAGE_TYPE}" ;;
+        already)    box_status_row "✔" "$C_GREEN" "Already installed: ${CURRENT_IMAGE_TYPE}; left unchanged." ;;
+        declined)   box_status_row "!" "$C_YELLOW" "Declined; nothing was changed." ;;
+        check-only) box_status_row "✔" "$C_GREEN" "Check-only complete: nothing was changed." ;;
+        *)          box_status_row "✖" "$C_RED" "Image setup incomplete; see errors above." ;;
+    esac
+    box_divider
     if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
-        if ! run_with_spinner "Querying Google Services Framework android_id" query_android_id; then
-            log_warn "Automatic android_id query failed; use the manual command in the summary."
-        fi
+        box_row "Next: ./scripts/register-gapps.sh"
+        box_row "(Android ID + Play Protect registration)"
+    else
+        box_row "Want Google Play?  ./scripts/${SCRIPT_NAME}"
     fi
-    if (( UI_STARTED_SESSION )); then
-        stop_ui_session || true
-        log_info "Session started by this script was stopped; launch anytime with: waydroid show-full-ui"
-    elif (( UI_PREEXISTING_SESSION )); then
-        log_info "Pre-existing session left running."
-    fi
-    return 0
+    box_bottom
 }
 
 main() {
     while (( $# > 0 )); do
         case "$1" in
-            --launch-ui)    DOWNLOAD_MODE=0 ;;
-            --download)     DOWNLOAD_MODE=1 ;;
+            --download)     ;;  # compatibility: the only mode
             --force-reinit) FORCE_REINIT=1 ;;
             --check-only)   CHECK_ONLY=1 ;;
             --yes|-y|--non-interactive) ASSUME_YES=1 ;;
@@ -457,14 +261,9 @@ main() {
                     exit 2
                 fi
                 SYSTEM_TYPE="${2^^}"
-                SYSTEM_FLAG_GIVEN=1
                 shift
                 ;;
-            --system=*)
-                SYSTEM_TYPE="${1#*=}"
-                SYSTEM_TYPE="${SYSTEM_TYPE^^}"
-                SYSTEM_FLAG_GIVEN=1
-                ;;
+            --system=*)     SYSTEM_TYPE="${1#*=}"; SYSTEM_TYPE="${SYSTEM_TYPE^^}" ;;
             -h|--help)      usage; exit 0 ;;
             --)             shift; break ;;
             *)
@@ -482,12 +281,8 @@ main() {
     fi
     case "$SYSTEM_TYPE" in
         GAPPS|VANILLA) ;;
-        *)
-            printf "Invalid --system value '%s'. Expected GAPPS or VANILLA.\n" "$SYSTEM_TYPE" >&2
-            exit 2
-            ;;
+        *) printf "Invalid --system value '%s'. Expected GAPPS or VANILLA.\n" "$SYSTEM_TYPE" >&2; exit 2 ;;
     esac
-
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         printf 'Do not run this script as root or with sudo.\n' >&2
         exit 1
@@ -495,10 +290,8 @@ main() {
 
     if (( CHECK_ONLY )); then
         MODE_DESCRIPTION="check-only mode  ·  nothing will be changed"
-    elif (( DOWNLOAD_MODE )); then
-        MODE_DESCRIPTION="download mode  ·  script-driven waydroid init"
     else
-        MODE_DESCRIPTION="recommended mode  ·  launch UI and finish setup inside it"
+        MODE_DESCRIPTION="install mode  ·  official waydroid init"
     fi
     TOTAL_STEPS=3
 
@@ -513,69 +306,53 @@ main() {
     step_begin "Checking Waydroid state"
     check_state
 
+    if (( INSTALLED == 0 )); then
+        log_fail "Waydroid is not installed; run ./scripts/install-waydroid.sh first."
+        step_begin "Summarizing"
+        print_summary "failed"
+        exit 1
+    fi
+
+    local already=0
+    (( INITIALIZED )) && [[ "$CURRENT_IMAGE_TYPE" == "$SYSTEM_TYPE" ]] && already=1
+
     if (( CHECK_ONLY )); then
-        step_begin "Summarizing state"
-        if (( INSTALLED == 0 )); then
-            log_info "Install core Waydroid first: ./scripts/install-waydroid.sh"
-            step_begin "Done"
-            print_summary "failed"
-            exit 1
+        if (( already )); then
+            log_ok "Google Play / GApps image is already installed (${CURRENT_IMAGE_TYPE})."
+        else
+            log_info "Install with: ./scripts/${SCRIPT_NAME}"
         fi
-        if (( INITIALIZED )) && [[ "$CURRENT_IMAGE_TYPE" == "$SYSTEM_TYPE" ]]; then
-            log_ok "Selected ${SYSTEM_TYPE} image is already initialized."
-            step_begin "Done"
-            print_summary "check-only"
-            return 0
-        fi
-        log_info "Next: ${SCRIPT_NAME} --download   (or launch the UI and finish setup inside it)"
         step_begin "Done"
+        step_begin "Summarizing"
         print_summary "check-only"
         return 0
     fi
 
-    if (( INSTALLED == 0 )); then
-        log_fail "Waydroid is not installed; run ./scripts/install-waydroid.sh first."
-        print_summary "failed"
-        exit 1
-    fi
-
     step_begin "Provisioning ${SYSTEM_TYPE} image"
-    if (( DOWNLOAD_MODE )); then
-        if (( INITIALIZED )) && [[ "$CURRENT_IMAGE_TYPE" == "$SYSTEM_TYPE" ]] && (( ! FORCE_REINIT )); then
-            log_ok "Waydroid images are already initialized (${SYSTEM_TYPE}); skipping download."
-        else
-            local drc=0
-            download_image || drc=$?
-            if (( drc == 2 )); then
-                print_summary "failed"
-                return 0
-            fi
-            if (( drc != 0 )); then
-                print_summary "failed"
-                exit 1
-            fi
+    local force=0 rc=0
+    if (( already )); then
+        log_ok "Google Play / GApps image is already installed (${CURRENT_IMAGE_TYPE})."
+        if [[ "$(already_installed_choice)" != "reinstall" ]]; then
+            log_info "Leaving the installed image untouched."
+            step_begin "Summarizing"
+            print_summary "already"
+            return 0
         fi
-    else
-        log_info "Recommended flow: Waydroid UI will launch next; finish image setup inside it."
-        if (( INITIALIZED )) && [[ "$CURRENT_IMAGE_TYPE" == "$SYSTEM_TYPE" ]]; then
-            log_info "Detected ${SYSTEM_TYPE} is already initialized; launching UI to verify and fetch the certification ID."
-        fi
+        force=1
+    elif (( CFG_EXISTS )) && [[ "$CURRENT_IMAGE_TYPE" != "NONE" && "$CURRENT_IMAGE_TYPE" != "$SYSTEM_TYPE" ]]; then
+        log_warn "Existing image is ${CURRENT_IMAGE_TYPE}; ${SYSTEM_TYPE} was selected (switching may reset app data)."
+        force=1
+    elif (( FORCE_REINIT )); then
+        force=1
     fi
 
-    step_begin "Launching UI and verifying"
-    if ! launch_flow; then
-        print_summary "failed"
-        exit 1
-    fi
-
-    CURRENT_IMAGE_TYPE="$(parse_image_type)"
-    if (( INITIALIZED )) || waydroid_initialized; then
-        INITIALIZED=1
-    fi
-    if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
-        print_cert_guidance
-    fi
-    print_summary "ok"
+    download_image "$force" || rc=$?
+    step_begin "Summarizing"
+    case "$rc" in
+        0) print_summary "installed" ;;
+        2) print_summary "declined"; return 0 ;;
+        *) print_summary "failed"; exit 1 ;;
+    esac
     return 0
 }
 

@@ -28,12 +28,14 @@
 # scripts/repair-waydroid.sh directly.
 #
 # Usage: ./script.sh [--no-anim] [--yes] [--check-only]
+#        curl -fsSL https://raw.githubusercontent.com/wtslinux/Waydroid-Help/main/script.sh | bash
+#        (direct execution: see the bootstrap block below and the README)
 #
 # Shared TUI helpers live in lib/ui.sh (sourced via a path resolved from this
 # script's own location). NO_COLOR, --no-anim, TERM=dumb, and non-TTY stdin /
 # stdout all fall back to a plain static menu. Forwarded flags:
 # --no-anim is forwarded to every tool; --yes/--check-only are forwarded only
-# to tools that support them (installer: both; play-register: --check-only).
+# to tools that support them (installer: both; register-gapps: --check-only).
 #
 # The animated banner is played once on entry and stays as the persistent
 # top header of the full-screen (alternate-screen) menu: redraws clear and
@@ -43,6 +45,55 @@
 # to a compact one-line banner and a compact status strip (and smaller page
 # size only as a last resort) so the options stay on screen together.
 #
+
+# ---------------------------------------------------------------------------
+# Direct execution (curl | bash) bootstrap
+#
+# When this file is piped into bash (or run through process substitution) there is
+# no repository next to it. In that case: fetch a shallow copy of the repo into the
+# user's cache dir (never into the working directory), then re-run the real script.sh
+# from there. Nothing is installed or changed on the system by this step.
+#   - override: WAYDROID_TOOLKIT_REPO / WAYDROID_TOOLKIT_BRANCH / WAYDROID_TOOLKIT_DIR
+#   - without a controlling terminal it only runs --check-only (no tool is launched)
+# ---------------------------------------------------------------------------
+wt_bootstrap() {
+    local repo="${WAYDROID_TOOLKIT_REPO:-https://github.com/wtslinux/Waydroid-Help.git}"
+    local branch="${WAYDROID_TOOLKIT_BRANCH:-main}"
+    local dest="${WAYDROID_TOOLKIT_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/waydroid-toolkit/src}"
+    local marker=".waydroid-toolkit-bootstrap" url_ok=0
+    [[ "$repo" =~ ^https://[A-Za-z0-9._~/-]+$ ]] && url_ok=1
+    [[ "${WAYDROID_TOOLKIT_ALLOW_LOCAL:-0}" == 1 && "$repo" =~ ^file:///[A-Za-z0-9._~/-]+$ ]] && url_ok=1
+    (( url_ok )) || { printf 'waydroid-toolkit: refusing repository URL (https only): %s\n' "$repo" >&2; exit 2; }
+    [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || { printf 'waydroid-toolkit: invalid branch name.\n' >&2; exit 2; }
+    [[ "${EUID:-$(id -u)}" -ne 0 ]] || { printf 'waydroid-toolkit: do not run this as root; it calls sudo where needed.\n' >&2; exit 1; }
+    command -v git >/dev/null 2>&1 || { printf 'waydroid-toolkit: git is required for direct execution (sudo apt install git).\n' >&2; exit 1; }
+
+    printf 'waydroid-toolkit: fetching %s (%s) into %s\n' "$repo" "$branch" "$dest" >&2
+    if [[ -e "$dest" ]]; then
+        [[ -f "${dest}/${marker}" && -d "${dest}/.git" ]] || { printf 'waydroid-toolkit: %s exists and is not a bootstrap copy; remove it or set WAYDROID_TOOLKIT_DIR.\n' "$dest" >&2; exit 1; }
+        [[ "$(git -C "$dest" remote get-url origin 2>/dev/null)" == "$repo" ]] || { printf 'waydroid-toolkit: %s points at a different repository; remove it first.\n' "$dest" >&2; exit 1; }
+        git -C "$dest" fetch --quiet --depth 1 origin "$branch" && git -C "$dest" checkout --quiet --force FETCH_HEAD \
+            || { printf 'waydroid-toolkit: update failed (check the network); using the existing copy.\n' >&2; }
+    else
+        mkdir -p -- "$(dirname -- "$dest")" || exit 1
+        git clone --quiet --depth 1 --branch "$branch" -- "$repo" "$dest" || { printf 'waydroid-toolkit: clone failed.\n' >&2; exit 1; }
+        : >"${dest}/${marker}"
+    fi
+    [[ -r "${dest}/script.sh" && -r "${dest}/lib/ui.sh" ]] || { printf 'waydroid-toolkit: fetched copy is incomplete.\n' >&2; exit 1; }
+
+    # The piped stdin is the script itself: give the menu the real terminal, or fall back to a safe report.
+    if ( exec </dev/tty ) 2>/dev/null; then
+        exec bash "${dest}/script.sh" "$@" </dev/tty
+    fi
+    printf 'waydroid-toolkit: no terminal available; running --check-only (nothing is launched or changed).\n' >&2
+    exec bash "${dest}/script.sh" "$@" --check-only --no-anim </dev/null
+}
+
+_wt_self="${BASH_SOURCE[0]:-}"
+if [[ -z "$_wt_self" || ! -f "$_wt_self" || ! -r "$(dirname -- "$_wt_self")/lib/ui.sh" ]]; then
+    wt_bootstrap "$@"
+fi
+unset _wt_self
 
 set -Eeuo pipefail
 
@@ -197,13 +248,14 @@ WAYDROID_NET_SCRIPT="${WAYDROID_NET_SCRIPT:-/usr/lib/waydroid/data/scripts/waydr
 DPKG_INFO_DIR="${DPKG_INFO_DIR:-/var/lib/dpkg/info}"
 SYS_MODULE_DIR="${SYS_MODULE_DIR:-/sys/module}"
 
-CATEGORIES=("Install & Repair" "Google & Apps" "Desktop & Tweaks" "System & Repo")
+CATEGORIES=("Install & Repair" "Google & Apps" "Image Tweaks" "Desktop & Tweaks" "System & Repo")
 
 # Items are stored as "label|path-or-action|kind" per category.
 declare -A CAT_ITEMS=()
-CAT_ITEMS["Install & Repair"]=$'Install & Repair Waydroid|install-repair|action\nRepair Waydroid|scripts/repair-waydroid.sh|tool\nFix Network/Kernel|scripts/fix-waydroid-net.sh|tool\nGoogle Image/GApps Setup|scripts/install-gapps-image.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
-CAT_ITEMS["Google & Apps"]=$'Google Play Certification / Android ID|scripts/play-register.sh|tool\nDebloat Unwanted Apps|scripts/debloat-gapps.sh|tool'
-CAT_ITEMS["Desktop & Tweaks"]=$'Hide/Restore Desktop Shortcuts|scripts/hide-shortcuts.sh|tool\nARM Translator Guide|scripts/arm-translator.sh|tool'
+CAT_ITEMS["Install & Repair"]=$'Install & Repair Waydroid|install-repair|action\nRepair Waydroid|scripts/repair-waydroid.sh|tool\nFix Network/Kernel|scripts/fix-waydroid-net.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
+CAT_ITEMS["Google & Apps"]=$'Install Google Play (GApps) Image|scripts/install-gapps-image.sh|tool\nGoogle Android ID / Registration|scripts/register-gapps.sh|tool\nDebloat Waydroid Apps|scripts/debloat-waydroid.sh|tool'
+CAT_ITEMS["Image Tweaks"]=$'Install ARM Translation (libhoudini)|scripts/install-libhoudini.sh|tool\nRoot (Magisk via Overlay)|scripts/root-waydroid.sh|tool'
+CAT_ITEMS["Desktop & Tweaks"]=$'Keyboard & Clipboard (Input)|scripts/fix-waydroid-input.sh|tool\nWireless ADB & Permissions|scripts/setup-wireless-adb.sh|tool\nMulti-Window Mode (Floating Apps)|scripts/waydroid-multiwindow.sh|tool\nClean Desktop Shortcuts|scripts/clean-desktop-shortcuts.sh|tool'
 CAT_ITEMS["System & Repo"]=$'Re-run System Detection|redetect|action\nCheck Script Health|health|action'
 
 VIEW_MODE="cat"        # cat | all | cats
@@ -519,7 +571,10 @@ menu_term_size() {
     else
         UI_WIDTH=24
     fi
-    FRAME_BUDGET=$(( FRAME_ROWS - 1 ))   # reserve 1 line for the prompt
+    # Reserve 2 lines: the prompt itself and the newline echoed when the user
+    # presses Enter. With only 1 reserved, a full-height frame makes that
+    # newline scroll the terminal and push the persistent banner off the top.
+    FRAME_BUDGET=$(( FRAME_ROWS - 2 ))
     if (( FRAME_BUDGET < 0 )); then FRAME_BUDGET=0; fi
 }
 
@@ -553,6 +608,10 @@ choose_frame_layout() {
     elif (( full_ok && banner_n + 5 + body <= FRAME_BUDGET )); then
         FRAME_HEADER_MODE="full"
         FRAME_STATUS_MODE="compact"
+    elif (( full_ok && banner_n + 1 + body <= FRAME_BUDGET )); then
+        # Keep the banner; shed the status strip down to one line first.
+        FRAME_HEADER_MODE="full"
+        FRAME_STATUS_MODE="line"
     elif (( 1 + 5 + body <= FRAME_BUDGET )); then
         FRAME_HEADER_MODE="compact"
         FRAME_STATUS_MODE="compact"
@@ -572,6 +631,28 @@ frame_fits() {
         *)       status=1 ;;
     esac
     (( header + status + $1 <= FRAME_BUDGET ))
+}
+
+widest_menu_body() {
+    # Body rows of the tallest menu page across all views (All Tools page,
+    # any single category, category list), at the current PAGE_SIZE.
+    local name="" line="" total_all=0 widest=0 n=0 visible=0 footer=1 pages=1
+    for name in "${CATEGORIES[@]}"; do
+        n=0
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && n=$(( n + 1 ))
+        done <<<"${CAT_ITEMS[$name]}"
+        total_all=$(( total_all + n ))
+        visible=$(( n > PAGE_SIZE ? PAGE_SIZE : n ))
+        footer=1; (( n > PAGE_SIZE )) && footer=2
+        (( 5 + visible + footer - 1 > widest )) && widest=$(( 5 + visible + footer - 1 ))
+    done
+    visible=$(( total_all > PAGE_SIZE ? PAGE_SIZE : total_all ))
+    footer=1; (( total_all > PAGE_SIZE )) && footer=2
+    (( 5 + visible + footer - 1 > widest )) && widest=$(( 5 + visible + footer - 1 ))
+    n=$(( ${#CATEGORIES[@]} + 5 ))
+    (( n > widest )) && widest="$n"
+    printf '%s' "$widest"
 }
 
 compute_menu_frame_layout() {
@@ -598,7 +679,16 @@ compute_menu_frame_layout() {
             visible=1
         fi
         body=$(( 1 + 1 + visible + 1 + footer + 1 ))
-        choose_frame_layout "$body"
+        # Size the header for the tallest view (All Tools page) so switching
+        # between category and All Tools never swaps the banner for a
+        # compact one (or back): the header stays the same on every redraw.
+        local ref_body=""
+        ref_body="$(widest_menu_body)"
+        if (( ref_body > body )); then
+            choose_frame_layout "$ref_body"
+        else
+            choose_frame_layout "$body"
+        fi
         if frame_fits "$body"; then
             break
         fi
@@ -657,10 +747,6 @@ frame_begin() {
     if [[ "${FRAME_HEADER_MODE:-compact}" == "full" ]] && (( FRAME_COLS < 68 )); then
         FRAME_HEADER_MODE="compact"
     fi
-    local header_lines=1
-    if [[ "${FRAME_HEADER_MODE:-compact}" == "full" ]]; then
-        header_lines="$(banner_line_count)"
-    fi
     local stale="$FRAME_HEADER_STALE"
     FRAME_HEADER_STALE=0
     if (( ! FRAME_HEADER_DRAWN || stale )) || [[ "$FRAME_HEADER_MODE_DRAWN" != "$FRAME_HEADER_MODE" ]]; then
@@ -669,7 +755,12 @@ frame_begin() {
         FRAME_HEADER_DRAWN=1
         FRAME_HEADER_MODE_DRAWN="$FRAME_HEADER_MODE"
     else
-        printf '\033[%d;1H\033[J' $(( header_lines + 1 ))
+        # Repaint the (static, identical) header in place from the top row
+        # without clearing first, then clear only below it: no flicker, and it
+        # self-heals if the terminal scrolled or was resized between frames.
+        printf '\033[H'
+        render_banner_frame "$FRAME_HEADER_MODE"
+        printf '\033[J'
     fi
 }
 
@@ -1244,11 +1335,35 @@ forward_args_for() {
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
             ;;
-        scripts/play-register.sh)
+        scripts/debloat-waydroid.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--list"
+            ;;
+        scripts/setup-wireless-adb.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
+            ;;
+        scripts/root-waydroid.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
+            ;;
+        scripts/waydroid-multiwindow.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
+            ;;
+        scripts/clean-desktop-shortcuts.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
+            ;;
+        scripts/fix-waydroid-input.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
+            ;;
+        scripts/register-gapps.sh)
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
             ;;
-        scripts/uninstall-waydroid.sh)
+        scripts/uninstall-waydroid.sh|scripts/install-libhoudini.sh)
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--dry-run"
             ;;
@@ -1293,7 +1408,29 @@ launch_tool() {
     else
         log_warn "'${label}' exited with code ${rc}."
     fi
+    post_run_cleanup "$path"
     return $rc
+}
+
+post_run_cleanup() {
+    # Post-run hook: after any tool ran, back up and remove Waydroid-generated
+    # desktop entries the session/installer may have (re)created. Skipped for
+    # the cleaner itself (so --restore sticks), in check-only mode, when the
+    # script is missing, or with WAYDROID_TOOLKIT_NO_POSTCLEAN=1.
+    local ran="${1:-}" cleaner="${TOOLKIT_ROOT}/scripts/clean-desktop-shortcuts.sh" out="" rc=0
+    [[ "$ran" == "scripts/clean-desktop-shortcuts.sh" ]] && return 0
+    (( CHECK_ONLY )) && return 0
+    [[ "${WAYDROID_TOOLKIT_NO_POSTCLEAN:-0}" == 1 ]] && return 0
+    [[ -f "$cleaner" ]] || return 0
+    out="$(bash "$cleaner" --sweep 2>&1)" || rc=$?
+    if (( rc != 0 )); then
+        log_warn "Post-run shortcut cleanup failed (run Clean Desktop Shortcuts --diagnose)."
+    elif [[ "$out" == *"No Waydroid-generated entries"* ]]; then
+        log_info "Post-run shortcut cleanup: nothing to remove."
+    else
+        log_ok "Post-run shortcut cleanup: $(grep -E '^Removed|^Backup' <<<"$out" | tr '\n' ' ')"
+    fi
+    return 0
 }
 
 run_selected() {
@@ -1398,10 +1535,14 @@ handle_key() {
     local key="$1"
     if [[ "$VIEW_MODE" == "cats" ]]; then
         case "$key" in
-            1|2|3|4)
-                CUR_CAT=$(( key - 1 ))
-                VIEW_MODE="cat"
-                CUR_PAGE=0
+            [1-9])
+                if (( key >= 1 && key <= ${#CATEGORIES[@]} )); then
+                    CUR_CAT=$(( key - 1 ))
+                    VIEW_MODE="cat"
+                    CUR_PAGE=0
+                else
+                    invalid_selection "$key"
+                fi
                 ;;
             a)
                 VIEW_MODE="all"

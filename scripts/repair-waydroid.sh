@@ -15,7 +15,7 @@
 #   * missing waydroid0 bridge and kernel/nft problems - actual network
 #     remediation is delegated to scripts/fix-waydroid-net.sh
 #
-# Usage: ./scripts/repair-waydroid.sh [--dry-run|--check-only] [--yes] [--no-anim]
+# Usage: ./scripts/repair-waydroid.sh [--diagnose] [--dry-run|--check-only] [--restore] [--yes] [--no-anim]
 #
 # Nothing changes in --dry-run mode. Real repairs always require explicit
 # confirmation (or --yes); image quarantine/re-download gets its own
@@ -25,7 +25,15 @@
 # Shared TUI helpers are sourced from ../lib/ui.sh (resolved from this
 # script's own location). Paths can be overridden via environment for
 # testing: WAYDROID_CFG, WAYDROID_DATA_DIR, WAYDROID_IMAGES_DIR,
-# DROPIN_DIR, WAYDROID_NET_SCRIPT, DPKG_INFO_DIR, SYS_MODULE_DIR.
+# DROPIN_DIR, WAYDROID_NET_SCRIPT, DPKG_INFO_DIR, SYS_MODULE_DIR, WAYDROID_DEV_DIR,
+# PROC_FILESYSTEMS, IP_FORWARD_FILE, BINDER_SYNC_SCRIPT.
+#
+# Post-reboot recovery: after a reboot the host can expose binder nodes under
+# different names than waydroid.cfg records (binderfs mounted by systemd gives
+# anbox-binder, the cfg says binder), which leaves the container stopped with
+# 'Can't open /dev/binder'. This script detects that, a stale session, a
+# broken waydroid.cfg/overlay and disabled forwarding, backs up the cfg, fixes it,
+# and installs a small ExecStartPre sync so it cannot recur. --restore undoes it.
 #
 
 set -Eeuo pipefail
@@ -47,6 +55,8 @@ fi
 # shellcheck source=../lib/ui.sh
 source "$UI_LIB"
 
+SUDO_REASON="apply Waydroid repairs"
+
 SERVICE_NAME="waydroid-container.service"
 WAYDROID_DATA_DIR="${WAYDROID_DATA_DIR:-/var/lib/waydroid}"
 WAYDROID_CFG="${WAYDROID_CFG:-${WAYDROID_DATA_DIR}/waydroid.cfg}"
@@ -57,11 +67,21 @@ WAYDROID_NET_SCRIPT="${WAYDROID_NET_SCRIPT:-/usr/lib/waydroid/data/scripts/waydr
 NET_SCRIPT_BAK="${WAYDROID_NET_SCRIPT}.bak"
 DPKG_INFO_DIR="${DPKG_INFO_DIR:-/var/lib/dpkg/info}"
 SYS_MODULE_DIR="${SYS_MODULE_DIR:-/sys/module}"
+DEV_DIR="${WAYDROID_DEV_DIR:-/dev}"
+PROC_FILESYSTEMS="${PROC_FILESYSTEMS:-/proc/filesystems}"
+IP_FORWARD_FILE="${IP_FORWARD_FILE:-/proc/sys/net/ipv4/ip_forward}"
+BINDER_STATE_DIR="${WAYDROID_DATA_DIR}/.toolkit-binder"
+BINDER_SYNC_SCRIPT="${BINDER_SYNC_SCRIPT:-/usr/local/lib/waydroid-toolkit/waydroid-binder-sync.sh}"
+BINDER_SYNC_DIR="$(dirname -- "$BINDER_SYNC_SCRIPT")"
+BINDER_DROPIN="${DROPIN_DIR}/toolkit-binder.conf"
+LXC_NODES="${LXC_NODES:-${WAYDROID_DATA_DIR}/lxc/waydroid/config_nodes}"
 WAYDROID_BRIDGE="waydroid0"
 # Real Waydroid images are hundreds of MiB; anything under 1 MiB is corrupt.
 MIN_IMAGE_BYTES=1048576
 
 DRY_RUN=0
+DO_DIAGNOSE=0
+DO_RESTORE=0
 ASSUME_YES=0
 NO_ANIM="${NO_ANIM:-0}"
 UI_NO_ALT_SCREEN=1
@@ -92,6 +112,13 @@ SERVICE_ACTIVE=0
 BRIDGE_MISSING=0
 KERNEL_MODULES_MISSING=()
 DROPINS_CHANGED=0
+BINDER_MISMATCH=()
+CFG_BROKEN=0
+SESSION_STALE=0
+OVERLAY_BAD=()
+FORWARD_OFF=0
+LXC_NODES_STALE=0
+SERVICE_RESTART_NEEDED=0
 
 usage() {
     cat <<EOF
@@ -103,6 +130,10 @@ re-downloaded), stale systemd drop-ins, patched waydroid-net.sh without a
 clean backup, missing bridge/kernel issues (delegated).
 
 Options:
+  --diagnose      Print post-reboot evidence (service, journal, binder nodes, cfg,
+                  bridge, forwarding, session, overlay) and the detected issues; change nothing
+  --restore       Undo this script's post-reboot changes: restore the latest
+                  waydroid.cfg backup and remove the binder-sync drop-in/script
   --dry-run       Detect and print the targeted repair plan; change nothing
   --check-only    Alias for --dry-run
   --yes, -y, --non-interactive
@@ -114,21 +145,6 @@ Exit codes: 0 healthy / dry-run plan printed / all issues repaired,
 1 issues remain after repair (or a repair step failed), 2 usage error,
 130 interrupted.
 EOF
-}
-
-ensure_sudo() {
-    if ! command -v sudo >/dev/null 2>&1; then
-        log_fail "sudo is required for Waydroid repairs."
-        exit 1
-    fi
-    if sudo -n true 2>/dev/null; then
-        return 0
-    fi
-    log_info "Requesting sudo privileges (you may be prompted for your password)..."
-    if ! sudo -v; then
-        log_fail "sudo authentication failed or was cancelled."
-        exit 1
-    fi
 }
 
 add_issue() {
@@ -192,10 +208,6 @@ pkg_status_is_installed() {
             return 1
             ;;
     esac
-}
-
-module_loaded() {
-    [[ -d "${SYS_MODULE_DIR}/$1" ]]
 }
 
 kernel_config_state() {
@@ -463,6 +475,11 @@ detect_service_and_network() {
             BRIDGE_MISSING=1
             add_issue "BRIDGE_MISSING" "Missing/stale ${WAYDROID_BRIDGE} bridge" \
                 "service is active but the bridge interface is absent"
+            if command -v ss >/dev/null 2>&1 \
+                && ss -H -lnu 2>/dev/null | awk '{print $4}' | grep -Eq '^(\*|0\.0\.0\.0|\[::\]|192\.168\.240\.1):53$'; then
+                add_issue "DNS_PORT_CONFLICT" "Another service holds DNS port 53 on all addresses" \
+                    "blocks waydroid dnsmasq (e.g. AdGuardHome/Pi-hole); fix-waydroid-net.sh can switch it to DHCP-only"
+            fi
         fi
     fi
 
@@ -481,6 +498,108 @@ detect_service_and_network() {
         add_issue "KERNEL_MODULE_${mod^^}" "Kernel network module not loaded: ${mod}" \
             "state=${state}; remediation lives in scripts/fix-waydroid-net.sh"
     done
+}
+
+# ---------------------------------------------------------------------------
+# Post-reboot detection: binder node names, stale session, cfg/overlay, forwarding
+# ---------------------------------------------------------------------------
+
+cfg_value() {
+    # $1 = key in waydroid.cfg (exact key, so binder never matches binder_protocol)
+    sed -n "s/^${1}[[:space:]]*=[[:space:]]*//p" "$WAYDROID_CFG" 2>/dev/null | head -n 1 | tr -d '\r' || true
+}
+
+binderfs_loaded() {
+    grep -qw binder "$PROC_FILESYSTEMS" 2>/dev/null
+}
+
+binder_expected() {
+    # Node name Waydroid will actually use for a kind (binder|vndbinder|hwbinder):
+    # an existing plain node wins, then anbox-*, and with binderfs loaded
+    # Waydroid allocates anbox-* nodes itself.
+    local k="$1"
+    if [[ -e "${DEV_DIR}/${k}" ]]; then printf '%s' "$k"
+    elif [[ -e "${DEV_DIR}/anbox-${k}" ]]; then printf 'anbox-%s' "$k"
+    elif binderfs_loaded; then printf 'anbox-%s' "$k"
+    else printf '%s' "$k"; fi
+}
+
+waydroid_status_field() {
+    # $1 = field name (Session|Container); prints the value or nothing.
+    timeout 8 waydroid status 2>/dev/null | awk -F: -v k="$1" '$1==k {gsub(/[ \t]/, "", $2); print $2; exit}' || true
+}
+
+detect_post_reboot() {
+    BINDER_MISMATCH=()
+    CFG_BROKEN=0
+    SESSION_STALE=0
+    OVERLAY_BAD=()
+    FORWARD_OFF=0
+    LXC_NODES_STALE=0
+    local k="" cur="" exp="" d="" sess="" cont=""
+
+    if [[ -f "$WAYDROID_CFG" ]]; then
+        if [[ ! -s "$WAYDROID_CFG" ]] || ! grep -q '^\[waydroid\]' "$WAYDROID_CFG" 2>/dev/null; then
+            CFG_BROKEN=1
+            add_issue "CFG_BROKEN" "waydroid.cfg is empty or malformed" \
+                "${WAYDROID_CFG}; latest backup in ${BINDER_STATE_DIR} will be restored if one exists"
+        else
+            for k in binder vndbinder hwbinder; do
+                cur="$(cfg_value "$k")"
+                [[ -n "$cur" ]] || continue
+                [[ -e "${DEV_DIR}/${cur}" ]] && continue
+                exp="$(binder_expected "$k")"
+                [[ "$cur" == "$exp" ]] && continue
+                BINDER_MISMATCH+=("${k}:${cur}:${exp}")
+            done
+            if (( ${#BINDER_MISMATCH[@]} > 0 )); then
+                local BINDER_DETAIL="" m="" mk="" mc="" me=""
+                for m in "${BINDER_MISMATCH[@]}"; do
+                    IFS=: read -r mk mc me <<<"$m"
+                    BINDER_DETAIL+="${mk}: cfg=${mc} host=${me}; "
+                done
+                add_issue "BINDER_CFG_MISMATCH" "waydroid.cfg binder nodes do not exist after reboot" \
+                    "${BINDER_DETAIL} (container cannot start: Can't open /dev/binder)"
+            fi
+        fi
+    fi
+
+    if [[ -f "$WAYDROID_CFG" && -f "$LXC_NODES" ]] && (( CFG_BROKEN == 0 )); then
+        local have="" nodes_stale=""
+        for k in binder vndbinder hwbinder; do
+            cur="$(cfg_value "$k")"
+            [[ -n "$cur" ]] || continue
+            have="$(sed -n "s|^lxc.mount.entry = /dev/\([^ ]*\) dev/${k} none.*|\1|p" "$LXC_NODES" 2>/dev/null | head -n 1 || true)"
+            [[ -n "$have" && "$have" != "$cur" ]] && nodes_stale+="dev/${k}: binds /dev/${have}, cfg says ${cur}; "
+        done
+        if [[ -n "$nodes_stale" ]]; then
+            LXC_NODES_STALE=1
+            add_issue "LXC_NODES_STALE" "LXC node config binds binder nodes that differ from waydroid.cfg" \
+                "${nodes_stale}(${LXC_NODES}; container starts without binder: Failed to mount /dev/binder)"
+        fi
+    fi
+
+    for d in overlay overlay_rw overlay_work; do
+        if [[ -e "${WAYDROID_DATA_DIR}/${d}" && ! -d "${WAYDROID_DATA_DIR}/${d}" ]]; then
+            OVERLAY_BAD+=("${WAYDROID_DATA_DIR}/${d}")
+            add_issue "OVERLAY_BROKEN" "Overlay path is not a directory: ${d}" "${WAYDROID_DATA_DIR}/${d}"
+        fi
+    done
+
+    if (( SERVICE_ACTIVE )) && (( BINARY_OK )); then
+        sess="$(waydroid_status_field Session)"
+        cont="$(waydroid_status_field Container)"
+        if [[ "$sess" == RUNNING && "$cont" == STOPPED ]]; then
+            SESSION_STALE=1
+            add_issue "SESSION_STALE" "Stale session: session RUNNING but container STOPPED" \
+                "the UI cannot open; the session must be stopped and the container restarted"
+        fi
+        if [[ -r "$IP_FORWARD_FILE" && "$(cat "$IP_FORWARD_FILE" 2>/dev/null || echo 1)" != 1 ]]; then
+            FORWARD_OFF=1
+            add_issue "FORWARD_OFF" "net.ipv4.ip_forward is 0 after reboot" "guest internet will not work; fix-waydroid-net.sh makes it persistent"
+        fi
+    fi
+    return 0
 }
 
 detect_all() {
@@ -510,11 +629,12 @@ detect_all() {
     detect_dropins
     detect_net_script
     detect_service_and_network
+    detect_post_reboot
     return 0
 }
 
 needs_network_fix() {
-    (( BRIDGE_MISSING || DROPIN_MISMATCH )) && return 0
+    (( BRIDGE_MISSING || DROPIN_MISMATCH || FORWARD_OFF )) && return 0
     (( ${#KERNEL_MODULES_MISSING[@]} > 0 )) && return 0
     return 1
 }
@@ -568,6 +688,11 @@ print_repair_plan() {
         log_info "${prefix} download missing image(s) via scripts/install-gapps-image.sh --download: ${MISSING_IMAGES[*]}"
     fi
     (( ROOTFS_MISSING )) && log_info "${prefix} rootfs will be recreated by the image download"
+    (( CFG_BROKEN )) && log_info "${prefix} waydroid.cfg: keep the broken file as .broken-<ts>, roll back to the latest backup in ${BINDER_STATE_DIR}"
+    (( LXC_NODES_STALE )) && log_info "${prefix} lxc: rewrite stale binder bind-mounts in ${LXC_NODES} (backed up first)"
+    (( ${#BINDER_MISMATCH[@]} > 0 )) && log_info "${prefix} binder: back up waydroid.cfg to ${BINDER_STATE_DIR}, set node names (name:cfg:host = ${BINDER_MISMATCH[*]}), install ${BINDER_SYNC_SCRIPT} + ${BINDER_DROPIN} (ExecStartPre), restart the service"
+    (( ${#OVERLAY_BAD[@]} > 0 )) && log_info "${prefix} overlay: move non-directory path(s) aside as *.broken-<ts>: ${OVERLAY_BAD[*]}"
+    (( SESSION_STALE )) && log_info "${prefix} session: waydroid session stop, restart ${SERVICE_NAME}"
     (( SERVICE_ENABLED == 0 || SERVICE_ACTIVE == 0 )) \
         && log_info "${prefix} service: sudo systemctl enable --now ${SERVICE_NAME}"
     if needs_network_fix; then
@@ -715,6 +840,233 @@ run_network_fix() {
     run_child_script "fix-waydroid-net.sh" "${flags[@]}"
 }
 
+# ---------------------------------------------------------------------------
+# Post-reboot repairs (backup first, roll back on failure)
+# ---------------------------------------------------------------------------
+
+latest_cfg_backup() {
+    local f=""
+    for f in "${BINDER_STATE_DIR}"/waydroid.cfg.*; do
+        [[ -f "$f" && "$f" != *.broken-* ]] && printf '%s\n' "$f"
+    done 2>/dev/null | LC_ALL=C sort | tail -n 1
+}
+
+backup_cfg() {
+    # Sets CFG_BACKUP_PATH. Backup lives beside the data dir, outside the repo.
+    CFG_BACKUP_PATH="${BINDER_STATE_DIR}/waydroid.cfg.$(date +%Y%m%d-%H%M%S)"
+    sudo mkdir -p -- "$BINDER_STATE_DIR" || return 1
+    if [[ -f "$WAYDROID_CFG" ]]; then
+        sudo cp -p -- "$WAYDROID_CFG" "$CFG_BACKUP_PATH" || return 1
+    else
+        CFG_BACKUP_PATH=""
+    fi
+    return 0
+}
+
+write_binder_sync_script() {
+    # $1 = destination path (plain POSIX sh; runs as root from ExecStartPre)
+    cat >"$1" <<'SYNC'
+#!/bin/sh
+# Managed by waydroid-toolkit (repair-waydroid.sh). Undo: repair-waydroid.sh --restore
+# Keeps the binder/vndbinder/hwbinder names in waydroid.cfg equal to the nodes the
+# host really exposes this boot (binderfs gives anbox-*, a module with devices= gives
+# plain names). A mismatch leaves the container without binder.
+CFG="${WAYDROID_CFG:-/var/lib/waydroid/waydroid.cfg}"
+DEVD="${WAYDROID_DEV_DIR:-/dev}"
+PROCFS="${PROC_FILESYSTEMS:-/proc/filesystems}"
+STATE="$(dirname "$CFG")/.toolkit-binder"
+[ -s "$CFG" ] || exit 0
+grep -q '^\[waydroid\]' "$CFG" || exit 0
+changed=0
+for k in binder vndbinder hwbinder; do
+    cur="$(sed -n "s/^$k[[:space:]]*=[[:space:]]*//p" "$CFG" | head -n 1)"
+    [ -n "$cur" ] || continue
+    [ -e "$DEVD/$cur" ] && continue
+    if [ -e "$DEVD/$k" ]; then want="$k"
+    elif [ -e "$DEVD/anbox-$k" ]; then want="anbox-$k"
+    elif grep -qw binder "$PROCFS" 2>/dev/null; then want="anbox-$k"
+    else want="$k"; fi
+    [ "$cur" = "$want" ] && continue
+    if [ "$changed" = 0 ]; then
+        mkdir -p "$STATE" && cp -p "$CFG" "$STATE/waydroid.cfg.$(date +%Y%m%d-%H%M%S)-boot" || exit 0
+        changed=1
+    fi
+    sed -i "s|^$k[[:space:]]*=.*|$k = $want|" "$CFG"
+    echo "waydroid-binder-sync: $k $cur -> $want"
+done
+# The LXC node bind-mounts are generated from the cfg only by `waydroid upgrade`;
+# keep them pointing at the cfg's node names (a stale /dev/binder bind leaves the
+# container without binder: "Failed to mount /dev/binder").
+NODES="$(dirname "$CFG")/lxc/waydroid/config_nodes"
+if [ -f "$NODES" ]; then
+    nchanged=0
+    for k in binder vndbinder hwbinder; do
+        cur="$(sed -n "s/^$k[[:space:]]*=[[:space:]]*//p" "$CFG" | head -n 1)"
+        [ -n "$cur" ] || continue
+        have="$(sed -n "s|^lxc.mount.entry = /dev/\([^ ]*\) dev/$k none.*|\1|p" "$NODES" | head -n 1)"
+        [ -n "$have" ] && [ "$have" != "$cur" ] || continue
+        if [ "$nchanged" = 0 ]; then
+            mkdir -p "$STATE" && cp -p "$NODES" "$STATE/config_nodes.$(date +%Y%m%d-%H%M%S)-boot" || exit 0
+            nchanged=1
+        fi
+        sed -i "s|^\(lxc.mount.entry = \)/dev/[^ ]* \(dev/$k none\)|\1/dev/$cur \2|" "$NODES"
+        echo "waydroid-binder-sync: config_nodes dev/$k /dev/$have -> /dev/$cur"
+    done
+fi
+exit 0
+SYNC
+}
+
+repair_cfg_rollback() {
+    ensure_sudo
+    local b="" broken=""
+    b="$(latest_cfg_backup || true)"
+    if [[ -z "$b" ]] || ! grep -q '^\[waydroid\]' "$b" 2>/dev/null; then
+        log_fail "No usable waydroid.cfg backup in ${BINDER_STATE_DIR}; re-initialize with: sudo waydroid init -f"
+        return 1
+    fi
+    broken="${WAYDROID_CFG}.broken-$(date +%Y%m%d-%H%M%S)"
+    sudo cp -p -- "$WAYDROID_CFG" "$broken" 2>/dev/null || true
+    if sudo cp -p -- "$b" "$WAYDROID_CFG"; then
+        log_ok "Rolled waydroid.cfg back to ${b} (broken copy kept: ${broken})"
+        SERVICE_RESTART_NEEDED=1
+        return 0
+    fi
+    log_fail "Could not restore ${b}."
+    return 1
+}
+
+repair_binder() {
+    ensure_sudo
+    local tmp="" rc=0 backup=""
+    ensure_tmp_dir || return 1
+    tmp="${TMP_DIR}/binder-sync.sh"
+    write_binder_sync_script "$tmp" || return 1
+    backup_cfg || { log_fail "Could not back up waydroid.cfg; nothing was changed."; return 1; }
+    backup="$CFG_BACKUP_PATH"
+    [[ -n "$backup" ]] && log_info "Backed up waydroid.cfg -> ${backup}"
+    sudo mkdir -p -- "$BINDER_SYNC_DIR" "$DROPIN_DIR" || rc=1
+    (( rc == 0 )) && sudo install -m 0755 -- "$tmp" "$BINDER_SYNC_SCRIPT" || rc=1
+    if (( rc == 0 )); then
+        printf '[Service]\nExecStartPre=-%s\n' "$BINDER_SYNC_SCRIPT" | sudo tee "$BINDER_DROPIN" >/dev/null || rc=1
+    fi
+    # Apply the sync now (it only edits names that do not exist on this host).
+    if (( rc == 0 )); then
+        sudo env WAYDROID_CFG="$WAYDROID_CFG" WAYDROID_DEV_DIR="$DEV_DIR" PROC_FILESYSTEMS="$PROC_FILESYSTEMS" \
+            "$BINDER_SYNC_SCRIPT" || rc=1
+    fi
+    if (( rc != 0 )); then
+        log_fail "Binder sync failed; rolling back."
+        [[ -n "$backup" ]] && sudo cp -p -- "$backup" "$WAYDROID_CFG" || true
+        sudo rm -f -- "$BINDER_DROPIN" "$BINDER_SYNC_SCRIPT"
+        return 1
+    fi
+    log_ok "waydroid.cfg binder names synced; ${BINDER_DROPIN} keeps them in sync on every start."
+    DROPINS_CHANGED=1
+    SERVICE_RESTART_NEEDED=1
+    return 0
+}
+
+repair_overlay() {
+    ensure_sudo
+    local p="" ts=""
+    ts="$(date +%Y%m%d-%H%M%S)"
+    for p in "${OVERLAY_BAD[@]}"; do
+        if sudo mv -- "$p" "${p}.broken-${ts}"; then
+            log_ok "Moved aside: ${p} -> ${p}.broken-${ts} (Waydroid recreates the layer)"
+            SERVICE_RESTART_NEEDED=1
+        else
+            log_fail "Could not move ${p}."
+        fi
+    done
+    return 0
+}
+
+repair_session_and_restart() {
+    # Stop the stale user session, then restart the container service so the
+    # (now consistent) config is read. Start the UI again afterwards.
+    ensure_sudo
+    if (( SESSION_STALE )) || [[ "$(waydroid_status_field Session)" == RUNNING ]]; then
+        run_with_spinner "Stopping stale Waydroid session" bash -c 'timeout 25 waydroid session stop >/dev/null 2>&1 || true' || true
+    fi
+    run_with_spinner "Reloading systemd" sudo systemctl daemon-reload || return 1
+    run_with_spinner "Restarting ${SERVICE_NAME}" sudo systemctl restart "$SERVICE_NAME" || return 1
+    start_session_and_wait
+}
+
+start_session_and_wait() {
+    # The container is only created when a session starts: start one and wait
+    # until Container reports RUNNING, so the verification below is meaningful.
+    command -v waydroid >/dev/null 2>&1 || return 0
+    mkdir -p -- "${HOME:-/tmp}/.local/state/waydroid-toolkit/repair" 2>/dev/null || true
+    run_with_spinner "Starting a fresh Waydroid session" bash -c \
+        'setsid -f waydroid session start >"${HOME}/.local/state/waydroid-toolkit/repair/session-start.log" 2>&1 </dev/null' || true
+    local i=0 wait="${RESTART_WAIT_SECS:-60}"
+    while (( i < wait )); do
+        [[ "$(waydroid_status_field Container)" == RUNNING ]] && { log_ok "Container is RUNNING."; return 0; }
+        sleep 2
+        i=$(( i + 2 ))
+    done
+    log_warn "Container did not reach RUNNING within ${wait}s; check: journalctl -u ${SERVICE_NAME} -b | grep -v presence | tail, ${HOME}/.local/state/waydroid-toolkit/repair/session-start.log"
+    return 1
+}
+
+restore_post_reboot() {
+    # --restore: undo what repair_binder installed and roll back waydroid.cfg.
+    local b="" rc=0
+    b="$(latest_cfg_backup || true)"
+    if [[ -z "$b" && ! -f "$BINDER_DROPIN" && ! -f "$BINDER_SYNC_SCRIPT" ]]; then
+        log_info "Nothing to restore: no binder-sync files and no waydroid.cfg backup in ${BINDER_STATE_DIR}."
+        return 0
+    fi
+    [[ -n "$b" ]] && log_info "Latest waydroid.cfg backup: ${b}"
+    [[ -f "$BINDER_DROPIN" ]] && log_info "Will remove: ${BINDER_DROPIN}"
+    [[ -f "$BINDER_SYNC_SCRIPT" ]] && log_info "Will remove: ${BINDER_SYNC_SCRIPT}"
+    if (( DRY_RUN )); then
+        log_info "[DRY-RUN] would restore waydroid.cfg from the backup and remove the sync files; nothing changed."
+        return 0
+    fi
+    confirm "Restore waydroid.cfg from the latest backup and remove the binder-sync drop-in/script?" || return 2
+    ensure_sudo
+    sudo rm -f -- "$BINDER_DROPIN" "$BINDER_SYNC_SCRIPT" || rc=1
+    if [[ -n "$b" ]] && grep -q '^\[waydroid\]' "$b"; then
+        sudo cp -p -- "$b" "$WAYDROID_CFG" || rc=1
+    fi
+    run_with_spinner "Reloading systemd" sudo systemctl daemon-reload || true
+    (( rc == 0 )) && log_ok "Restored. Restart with: sudo systemctl restart ${SERVICE_NAME}" || log_fail "Restore incomplete."
+    return $rc
+}
+
+print_boot_evidence() {
+    log_step "Post-reboot evidence"
+    local k="" cur="" st="" n=0 fwd=""
+    if command -v systemctl >/dev/null 2>&1; then
+        diag_row "Service" "enabled=$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || echo ?) active=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo ?)"
+        n="$(journalctl -u "$SERVICE_NAME" -b --no-pager 2>/dev/null | grep -c "Can't open /dev/binder" || true)"
+        diag_row "Journal (this boot)" "${n:-0} \"Can't open /dev/binder\" errors"
+        journalctl -u "$SERVICE_NAME" -b --no-pager 2>/dev/null | grep -v -E "presence handler|Can't open /dev/binder|^[a-z ]*$" | grep -i -E 'error|fail|denied' | tail -n 3 | cut -c1-160 | sed 's/^/      /' || true
+    fi
+    diag_row "Kernel" "$(uname -r); binder_linux $(grep -q '^binder_linux' /proc/modules 2>/dev/null && echo loaded || echo 'not loaded'); binderfs $(binderfs_loaded && echo yes || echo no)"
+    for k in binder vndbinder hwbinder; do
+        cur="$(cfg_value "$k")"
+        st="missing"; [[ -e "${DEV_DIR}/${cur:-?}" ]] && st="present"
+        diag_row "cfg ${k}" "${cur:-unset} (/dev node ${st}; host would use $(binder_expected "$k"))"
+    done
+    diag_row "Nodes" "$( { ls "${DEV_DIR}" 2>/dev/null || true; } | { grep -E 'binder' || true; } | tr '\n' ' ')"
+    diag_row "waydroid status" "Session=$(waydroid_status_field Session) Container=$(waydroid_status_field Container)"
+    fwd="$(cat "$IP_FORWARD_FILE" 2>/dev/null || echo ?)"
+    diag_row "Network" "ip_forward=${fwd}; ${WAYDROID_BRIDGE}: $(ip -br link show "$WAYDROID_BRIDGE" 2>/dev/null | awk '{print $2}' || true)"
+    if command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then
+        diag_row "nft" "$(nft list ruleset 2>/dev/null | grep -c 'chain' || true) chains"
+    else
+        diag_row "nft" "not readable without sudo (run fix-waydroid-net.sh --diagnose)"
+    fi
+    diag_row "Overlay" "$(ls "${WAYDROID_DATA_DIR}/overlay" 2>/dev/null | tr '\n' ' ')"
+    diag_row "Backups" "$( { ls "${BINDER_STATE_DIR}" 2>/dev/null || true; } | wc -l) cfg backup(s) in ${BINDER_STATE_DIR}"
+}
+
+diag_row() { printf '  %s: %s\n' "$1" "$2"; }
+
 apply_repairs() {
     local rc=0
 
@@ -750,6 +1102,19 @@ apply_repairs() {
         else
             log_warn "Image repair declined; corrupt/missing images were left untouched."
         fi
+    fi
+
+    if (( CFG_BROKEN )); then
+        repair_cfg_rollback || rc=$?
+    fi
+    if (( ${#BINDER_MISMATCH[@]} > 0 || LXC_NODES_STALE )); then
+        repair_binder || rc=$?
+    fi
+    if (( ${#OVERLAY_BAD[@]} > 0 )); then
+        repair_overlay || rc=$?
+    fi
+    if (( SERVICE_RESTART_NEEDED || SESSION_STALE )); then
+        repair_session_and_restart || rc=$?
     fi
 
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 \
@@ -799,6 +1164,8 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             --dry-run|--check-only) DRY_RUN=1 ;;
+            --diagnose)    DO_DIAGNOSE=1 ;;
+            --restore)     DO_RESTORE=1 ;;
             --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --no-anim)     NO_ANIM=1 ;;
             -h|--help)     usage; exit 0 ;;
@@ -838,8 +1205,23 @@ main() {
     box_row "${BOOT_OS:-Linux} · ${BOOT_DISPLAY:-No display} · ${MODE_DESCRIPTION}"
     box_bottom
 
+    if (( DO_RESTORE )); then
+        step_begin "Restoring post-reboot changes"
+        local rrc=0
+        restore_post_reboot || rrc=$?
+        if (( rrc == 2 )); then log_warn "Cancelled; nothing was changed."; fi
+        press_enter_to_continue "Press Enter to return..."
+        return $(( rrc == 2 ? 0 : rrc ))
+    fi
+
     step_begin "Scanning for broken Waydroid state"
     detect_all
+    if (( DO_DIAGNOSE )); then
+        print_boot_evidence
+        print_detection_report
+        press_enter_to_continue "Press Enter to return..."
+        return 0
+    fi
     print_detection_report
 
     if (( $(issue_count) == 0 )); then

@@ -1,0 +1,14 @@
+# Zero-binary rule: never commit blobs, images, archives or APKs.
+*.so
+*.so.*
+*.apk
+*.img
+*.zip
+*.tar
+*.tar.*
+*.tgz
+*.7z
+*.xz
+*.gz
+*.simg
+*.sparse

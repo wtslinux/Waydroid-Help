@@ -22,7 +22,7 @@
 #     The summary then points to the separate follow-up scripts:
 #       - Networking/kernel trouble -> scripts/fix-waydroid-net.sh
 #       - Google image / GApps      -> scripts/install-gapps-image.sh
-#       - Play certification        -> scripts/play-register.sh
+#       - Play certification        -> scripts/register-gapps.sh
 #
 # UI:
 #   * Pure Bash + standard tput/ANSI escapes; no gum/dialog dependency.
@@ -52,6 +52,8 @@ fi
 
 # shellcheck source=../lib/ui.sh
 source "$UI_LIB"
+
+SUDO_REASON="install packages, load modules, and manage services"
 
 SCRIPT_NAME="install-waydroid.sh"
 SCRIPT_VERSION="3.0.0"
@@ -231,7 +233,7 @@ kernel/nft/iptables modules, patch waydroid-net.sh, or provision Google
 images. After it completes, follow the printed next steps:
   * Networking/kernel trouble -> ./scripts/fix-waydroid-net.sh
   * Google image / GApps      -> ./scripts/install-gapps-image.sh
-  * Play certification        -> ./scripts/play-register.sh
+  * Play certification        -> ./scripts/register-gapps.sh
 
 Environment:
   NO_COLOR        Disable colors (animations still require a TTY).
@@ -241,21 +243,6 @@ Environment:
 
 Exit codes: 0 success, 1 pre-flight/runtime failure, 2 usage error, 130 interrupted.
 EOF
-}
-
-ensure_sudo() {
-    if ! command -v sudo >/dev/null 2>&1; then
-        log_fail "sudo is required to install packages, load modules, and manage services."
-        exit 1
-    fi
-    if sudo -n true 2>/dev/null; then
-        return 0
-    fi
-    log_info "Requesting sudo privileges (you may be prompted for your password)..."
-    if ! sudo -v; then
-        log_fail "sudo authentication failed or was cancelled."
-        exit 1
-    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -374,18 +361,6 @@ parse_waydroid_image_type() {
         *FOSS*)    printf 'FOSS' ;;
         *)         printf 'UNKNOWN' ;;
     esac
-}
-
-service_is_enabled() {
-    systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null
-}
-
-service_is_active() {
-    systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
-}
-
-module_loaded() {
-    [[ -d "/sys/module/$1" ]]
 }
 
 module_available() {
@@ -1707,7 +1682,7 @@ print_final_summary() {
     box_row "       ./scripts/install-gapps-image.sh"
     if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
         box_row "  3. Play certification (GAPPS already present):"
-        box_row "       ./scripts/play-register.sh"
+        box_row "       ./scripts/register-gapps.sh"
     fi
     box_row "  4. Launch Waydroid (Wayland session required):"
     box_row "       waydroid show-full-ui"
@@ -1843,11 +1818,11 @@ wizard_confirm_setup() {
 wizard_completion_prompt() {
     # Screen 4 footer prompt (after the summary, on the normal screen).
     if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
-        log_info "GAPPS image already present: certify with scripts/play-register.sh."
+        log_info "GAPPS image already present: certify with scripts/register-gapps.sh."
         if [[ -t 0 ]] && (( ! USER_ASSUME_YES )); then
             local input=""
             while true; do
-                if ! input="$(wizard_read_line "[P] Run scripts/play-register.sh  |  [Enter/Q] Finish: ")"; then
+                if ! input="$(wizard_read_line "[P] Run scripts/register-gapps.sh  |  [Enter/Q] Finish: ")"; then
                     return 0
                 fi
                 case "$input" in
@@ -1855,11 +1830,11 @@ wizard_completion_prompt() {
                         return 0
                         ;;
                     p)
-                        local pr="${TOOLKIT_ROOT}/scripts/play-register.sh"
+                        local pr="${TOOLKIT_ROOT}/scripts/register-gapps.sh"
                         if [[ -f "$pr" ]]; then
                             local -a fwd=()
                             (( NO_ANIM )) && fwd+=("--no-anim")
-                            log_step "Launching: scripts/play-register.sh"
+                            log_step "Launching: scripts/register-gapps.sh"
                             local rc=0
                             bash "$pr" "${fwd[@]}" || rc=$?
                             if (( rc == 0 )); then
@@ -1868,7 +1843,7 @@ wizard_completion_prompt() {
                                 log_warn "Play registration helper exited with code ${rc}."
                             fi
                         else
-                            log_warn "scripts/play-register.sh not found at ${pr}."
+                            log_warn "scripts/register-gapps.sh not found at ${pr}."
                         fi
                         wizard_press_enter "Press Enter to finish..."
                         return 0

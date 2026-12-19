@@ -113,7 +113,7 @@ ui_init() {
     ui_ensure_utf8_locale
     local no_color=0
     NO_COLOR_SET=0
-    if [[ -n "${NO_COLOR+x}" ]]; then
+    if [[ -n "${NO_COLOR:-}" ]]; then
         no_color=1
         NO_COLOR_SET=1
     fi
@@ -129,7 +129,7 @@ ui_init() {
     fi
 
     ANIM_ENABLED=0
-    if (( INTERACTIVE && ! NO_ANIM )); then
+    if (( INTERACTIVE && ! NO_ANIM && ! ${ASSUME_YES:-0} )); then
         ANIM_ENABLED=1
     fi
 
@@ -206,6 +206,17 @@ ui_init() {
     bootstrap_context
 }
 
+ui_refresh_size() {
+    # Re-read the terminal width (call before drawing width-sensitive output so
+    # resizes are honoured). Falls back to the previous value / 80 columns.
+    local tcols=""
+    if (( INTERACTIVE )); then
+        tcols="$(tput cols 2>/dev/null || true)"
+        [[ "$tcols" =~ ^[0-9]+$ ]] && (( tcols > 0 )) && UI_COLS="$tcols"
+    fi
+    return 0
+}
+
 bootstrap_context() {
     BOOT_OS="Linux"
     BOOT_CODENAME=""
@@ -248,7 +259,9 @@ cursor_hide() {
 }
 
 cursor_show() {
-    if (( CURSOR_HIDDEN )); then
+    # Restore whenever we may have hidden it (also covers a spinner subshell
+    # that was killed mid-hide); harmless when the cursor is already visible.
+    if (( CURSOR_HIDDEN || ${SPINNER_PID:+1}0 )); then
         if command -v tput >/dev/null 2>&1; then
             tput cnorm 2>/dev/null || printf '\033[?25h'
         else
@@ -429,6 +442,38 @@ ensure_tmp_dir() {
 }
 
 # ---------------------------------------------------------------------------
+# Shared system helpers (previously copy-pasted into every script)
+# ---------------------------------------------------------------------------
+
+ensure_sudo() {
+    # Callers may set SUDO_REASON to explain why privileges are needed.
+    if ! command -v sudo >/dev/null 2>&1; then
+        log_fail "sudo is required to ${SUDO_REASON:-apply system changes}."
+        exit 1
+    fi
+    if sudo -n true 2>/dev/null; then
+        return 0
+    fi
+    log_info "Requesting sudo privileges (you may be prompted for your password)..."
+    if ! sudo -v; then
+        log_fail "sudo authentication failed or was cancelled."
+        exit 1
+    fi
+}
+
+service_is_enabled() {
+    systemctl is-enabled --quiet "${SERVICE_NAME:-waydroid-container.service}" 2>/dev/null
+}
+
+service_is_active() {
+    systemctl is-active --quiet "${SERVICE_NAME:-waydroid-container.service}" 2>/dev/null
+}
+
+module_loaded() {
+    [[ -d "${SYS_MODULE_DIR:-/sys/module}/$1" ]]
+}
+
+# ---------------------------------------------------------------------------
 # Boxes, badges, tables
 # ---------------------------------------------------------------------------
 
@@ -528,6 +573,7 @@ ui_play_banner_animation() {
     # static rendering. Safe to call on every entry point: callers that redraw
     # (menus/wizards) should call this ONCE at startup, not per redraw.
     banner_lines
+    ui_refresh_size
     local i=0 c=""
 
     if (( ANIM_ENABLED && COLOR_ENABLED && UI_COLS >= 67 )); then
@@ -546,6 +592,9 @@ ui_play_banner_animation() {
             fi
         done
         cursor_show
+    elif (( UI_COLS < 68 )); then
+        # Too narrow for the block banner: a one-line wordmark never wraps.
+        printf '  %s%sWAYDROID%s %stoolkit%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
     else
         for (( i = 0; i < ${#BANNER_LINES[@]}; i++ )); do
             if (( COLOR_ENABLED )); then
@@ -706,13 +755,31 @@ run_with_spinner() {
 
     if (( ANIM_ENABLED )); then
         cursor_hide
+        ui_refresh_size
+        local spin_cols="$UI_COLS"
         (
             trap - ERR
             trap 'exit 0' TERM INT
-            local i=0
+            local i=0 secs=0 hint="" shown="" room=0 t0="$SECONDS"
+            local fit_label=""
+            fit_label="$(fit_text "$label" $(( spin_cols - 14 )))"
             while :; do
-                printf '\r\033[2K  %s%s%s %s' "$C_CYAN" "${frames[$i]}" "$C_RESET" "$label"
-                i=$(( (i + 1) % ${#frames[@]} ))
+                secs=$(( SECONDS - t0 ))
+                if (( i % 6 == 0 )); then
+                    # Newest captured output line, sanitized and trimmed, as a dim hint.
+                    hint="$(tail -n 1 -- "$log_file" 2>/dev/null | tr -d '\r' | tr -c '[:print:]' ' ' || true)"
+                    hint="${hint#"${hint%%[![:space:]]*}"}"
+                    room=$(( spin_cols - ${#fit_label} - 14 ))
+                    if (( room > 12 && ${#hint} > 0 )); then
+                        shown="$(fit_text "$hint" "$room")"
+                    else
+                        shown=""
+                    fi
+                fi
+                printf '\r\033[2K  %s%s%s %s %s%ds%s' "$C_CYAN" "${frames[$((i % ${#frames[@]}))]}" "$C_RESET" \
+                    "$fit_label" "$C_DIM" "$secs" "$C_RESET"
+                [[ -n "$shown" ]] && printf ' %s· %s%s' "$C_DIM" "$shown" "$C_RESET"
+                i=$(( i + 1 ))
                 sleep 0.08
             done
         ) &
@@ -734,6 +801,7 @@ run_with_spinner() {
         cursor_show
     fi
 
+    label="$(fit_text "$label" $(( ${UI_COLS:-80} - 14 )))"
     end_ns="$(now_ns)"
     elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
     if (( elapsed_ms < 0 )); then

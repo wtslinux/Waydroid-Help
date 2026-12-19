@@ -40,6 +40,8 @@ fi
 # shellcheck source=../lib/ui.sh
 source "$UI_LIB"
 
+SUDO_REASON="stop services, purge packages, and remove system files"
+
 SERVICE_NAME="waydroid-container.service"
 WAYDROID_NET_SCRIPT="/usr/lib/waydroid/data/scripts/waydroid-net.sh"
 NET_SCRIPT_BAK="${WAYDROID_NET_SCRIPT}.bak"
@@ -83,21 +85,6 @@ backup (.bak), if present, is restored before the package purge.
 
 Exit codes: 0 success (or clean dry run), 1 refusal/failure, 2 usage error, 130 interrupted.
 EOF
-}
-
-ensure_sudo() {
-    if ! command -v sudo >/dev/null 2>&1; then
-        log_fail "sudo is required to stop services, purge packages, and remove system files."
-        exit 1
-    fi
-    if sudo -n true 2>/dev/null; then
-        return 0
-    fi
-    log_info "Requesting sudo privileges (you may be prompted for your password)..."
-    if ! sudo -v; then
-        log_fail "sudo authentication failed or was cancelled."
-        exit 1
-    fi
 }
 
 # ---------------------------------------------------------------------------
