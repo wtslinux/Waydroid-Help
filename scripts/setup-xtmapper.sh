@@ -7,7 +7,8 @@
 #   * downloads the APK from XtMapper's own GitHub release into a temp dir under /tmp,
 #     verifies it (zip integrity, manifest, package name, SHA256 shown for you to confirm),
 #   * installs it into Waydroid with adb and removes the download,
-#   * runs the host-side launcher XtMapper generates (`sudo waydroid shell -- sh .../start-waydroid.sh`).
+#   * runs the host-side launcher XtMapper generates (`waydroid shell -- sh .../start-waydroid.sh`), by default as a
+#     background systemd service that follows the Waydroid container (auto start, auto stop).
 #
 # Which build: native Waydroid capture (no nested Cage compositor) is only in builds that include upstream
 # PR #237, i.e. the "nightly" pre-release (default here). Stable v2.6.1 predates it and needs the legacy
@@ -16,7 +17,7 @@
 # Nothing here touches waydroid-net.sh, LXC_USE_NFT or /var/lib/waydroid/images/. State (what was installed)
 # lives in ~/.local/state/waydroid-toolkit/xtmapper/, never in the repository.
 #
-# Usage: ./scripts/setup-xtmapper.sh [--diagnose] [--install] [--stable] [--start] [--open] [--uninstall]
+# Usage: ./scripts/setup-xtmapper.sh [--diagnose] [--install] [--stable] [--start [--foreground]] [--stop] [--open] [--uninstall]
 #        [--dry-run] [--yes] [--no-anim]
 #
 
@@ -48,6 +49,7 @@ ADB_SERIAL="${WAYDROID_ADB_SERIAL:-192.168.240.112:5555}"
 UI_NO_ALT_SCREEN=1
 
 ACTION=""
+FOREGROUND=0
 CHANNEL="nightly"
 DRY_RUN=0
 ASSUME_YES=0
@@ -66,7 +68,10 @@ Options:
   --diagnose    Report Waydroid/adb state, whether XtMapper is installed, and whether its host launcher exists
   --install     Download the XtMapper nightly APK (native Waydroid capture) to /tmp, verify, adb install, delete it
   --stable      With --install: use the latest stable release instead (legacy Cage setup, no native capture)
-  --start       Run XtMapper's host launcher in the foreground (keep the terminal open while playing)
+  --start       Install a background systemd service that runs XtMapper's host launcher: auto-starts with the Waydroid
+                container and stops with it (root, no terminal needed; logs: journalctl -u waydroid-xtmapper)
+  --foreground  With --start: run the launcher in this terminal instead (Ctrl+C stops it)
+  --stop        Stop and remove that background service
   --open        Open XtMapper inside Waydroid (to pick Input Mode > Waydroid and create the launcher)
   --uninstall   Remove XtMapper from Waydroid
   --dry-run     Show what would happen; change nothing
@@ -227,7 +232,7 @@ cmd_install() {
     if [[ -n "$pkg" ]] && confirm "Allow 'display over other apps' for XtMapper now (its overlay needs it)?"; then
         adb -s "$ADB_SERIAL" shell appops set "$pkg" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 && log_ok "Overlay permission granted." || log_warn "Could not grant it; XtMapper will ask inside Android."
     fi
-    printf '\n  Next:\n    1. ./scripts/%s --open     (in XtMapper: Input Mode > Waydroid; this creates its launcher script)\n    2. ./scripts/%s --start    (keep that terminal open while playing)\n' "$SCRIPT_NAME" "$SCRIPT_NAME"
+    printf '\n  Next:\n    1. ./scripts/%s --open     (in XtMapper: Input Mode > Waydroid; this creates its launcher script)\n    2. ./scripts/%s --start    (background service: runs with Waydroid, stops with it)\n' "$SCRIPT_NAME" "$SCRIPT_NAME"
     SUMMARY_NOTE="XtMapper ${CHANNEL} installed"
 }
 
@@ -241,7 +246,102 @@ cmd_open() {
     log_ok "Opened ${pkg}. Tap Input Mode and choose Waydroid; the app then shows the startup command (this script's --start runs it for you)."
 }
 
+SERVICE_NAME="waydroid-xtmapper.service"
+SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}"
+LAUNCHER_DIR="/usr/local/lib/waydroid-toolkit"
+LAUNCHER_WRAPPER="${LAUNCHER_DIR}/xtmapper-launcher.sh"
+LXC_PATH="${WAYDROID_LXC_PATH:-/var/lib/waydroid/lxc}"
+
+wrapper_content() {
+    # Root-owned supervisor run by systemd. Starts XtMapper's host launcher while the Waydroid container is RUNNING
+    # and the launcher script exists; stops it when the container freezes/stops; systemd stops the whole unit
+    # together with waydroid-container.service (PartOf=).
+    cat <<'WRAPEOF'
+#!/bin/sh
+# Installed by waydroid-toolkit setup-xtmapper.sh; remove with: setup-xtmapper.sh --stop
+PKG="$1"
+case "$PKG" in xtr.keymapper*) ;; *) echo "bad package '$PKG'" >&2; exit 2 ;; esac
+SCRIPT="/data/data/${PKG}/files/start-waydroid.sh"
+LXC_PATH="${2:-/var/lib/waydroid/lxc}"
+state() { lxc-info -P "$LXC_PATH" -n waydroid -s 2>/dev/null | awk '{print $2}'; }
+child=""
+stop_child() { [ -n "$child" ] && kill "$child" 2>/dev/null; [ -n "$child" ] && wait "$child" 2>/dev/null; child=""; }
+trap 'stop_child; exit 0' TERM INT
+while true; do
+    if [ "$(state)" = RUNNING ] && waydroid shell -- sh -c "test -f '$SCRIPT'" >/dev/null 2>&1; then
+        echo "starting XtMapper launcher ($SCRIPT)"
+        waydroid shell -- sh "$SCRIPT" &
+        child=$!
+        while kill -0 "$child" 2>/dev/null && [ "$(state)" = RUNNING ]; do sleep 3; done
+        stop_child
+        echo "launcher stopped (container: $(state))"
+        sleep 3
+    else
+        sleep 5
+    fi
+done
+WRAPEOF
+}
+
+unit_content() {
+    cat <<UNITEOF
+[Unit]
+Description=XtMapper host launcher for Waydroid (waydroid-toolkit)
+After=waydroid-container.service
+PartOf=waydroid-container.service
+
+[Service]
+Type=simple
+ExecStart=${LAUNCHER_WRAPPER} $1 ${LXC_PATH}
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=waydroid-container.service
+UNITEOF
+}
+
 cmd_start() {
+    # Background service that follows the Waydroid container (auto start, auto stop).
+    local pkg="" t1="" t2=""
+    adb_ready || { log_fail "Waydroid is not reachable over adb at ${ADB_SERIAL} (needed once to find the XtMapper package)."; return 1; }
+    pkg="$(xt_package)"
+    [[ -n "$pkg" ]] || { log_fail "XtMapper is not installed (--install)."; return 1; }
+    [[ "$pkg" =~ ^xtr\.keymapper[A-Za-z0-9._]*$ ]] || { log_fail "Unexpected package name '${pkg}'."; return 1; }
+    printf '  Installs a systemd service (%s) that runs XtMapper'"'"'s host launcher in the background:\n' "$SERVICE_NAME"
+    printf '    - starts automatically whenever the Waydroid container starts, stops when it stops or freezes\n'
+    printf '    - runs as root (like `sudo waydroid shell`), so no password prompt and no open terminal are needed\n'
+    printf '    - files: %s and %s (both root-owned; removed by --stop)\n' "$SERVICE_FILE" "$LAUNCHER_WRAPPER"
+    printf '    - logs: journalctl -u %s\n' "$SERVICE_NAME"
+    printf '  The launcher script is created by XtMapper itself (Input Mode > Waydroid in the app, --open); the service waits for it.\n'
+    if (( DRY_RUN )); then
+        printf '  [DRY-RUN] install -m 0755 wrapper -> %s ; write %s (package %s) ; systemctl daemon-reload ; systemctl enable --now %s\n' "$LAUNCHER_WRAPPER" "$SERVICE_FILE" "$pkg" "$SERVICE_NAME"
+        return 0
+    fi
+    confirm "Install and start the background service now?" || return 2
+    acquire_root
+    (( HAVE_ROOT )) || { log_fail "Root is required to install the service."; return 1; }
+    have systemctl || { log_fail "systemd is required."; return 1; }
+    t1="$(mktemp)"; t2="$(mktemp)"
+    wrapper_content >"$t1"; unit_content "$pkg" >"$t2"
+    sudo mkdir -p -- "$LAUNCHER_DIR"
+    [[ -f "$LAUNCHER_WRAPPER" ]] && sudo cp -a -- "$LAUNCHER_WRAPPER" "${LAUNCHER_WRAPPER}.toolkit-bak"
+    [[ -f "$SERVICE_FILE" ]] && sudo cp -a -- "$SERVICE_FILE" "${SERVICE_FILE}.toolkit-bak"
+    sudo install -m 0755 -o root -g root -- "$t1" "$LAUNCHER_WRAPPER"
+    sudo install -m 0644 -o root -g root -- "$t2" "$SERVICE_FILE"
+    rm -f -- "$t1" "$t2"
+    sudo systemctl daemon-reload
+    if ! sudo systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1; then
+        log_fail "systemctl could not enable ${SERVICE_NAME}; see: journalctl -u ${SERVICE_NAME}"; return 1
+    fi
+    sleep 2
+    log_ok "Service ${SERVICE_NAME} is $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo unknown) (enabled with waydroid-container)."
+    mkdir -p -- "$STATE_DIR"; printf '%s %s service installed for %s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$SERVICE_NAME" "$pkg" >>"$INSTALL_LOG"
+    SUMMARY_NOTE="background launcher service installed"
+}
+
+cmd_start_foreground() {
     local pkg="" path=""
     adb_ready || { log_fail "Waydroid is not reachable over adb at ${ADB_SERIAL}."; return 1; }
     pkg="$(xt_package)"
@@ -254,9 +354,24 @@ cmd_start() {
         log_fail "XtMapper has not generated its launcher yet. Run --open, choose Input Mode > Waydroid in the app, then retry."
         return 1
     fi
-    printf '  Running XtMapper'"'"'s host launcher. Keep this terminal open while playing; Ctrl+C stops capture.\n'
-    printf '  (With polkit instead of sudo, run: pkexec /usr/bin/waydroid shell -- sh %s)\n' "$path"
-    sudo waydroid shell -- sh "$path" || { log_warn "The launcher exited with an error (see its output above; docs: capture-diagnostics)."; return 1; }
+    printf '  Running XtMapper'"'"'s host launcher in this terminal; Ctrl+C stops capture.\n'
+    sudo waydroid shell -- sh "$path" || { log_warn "The launcher exited with an error (see its output above)."; return 1; }
+}
+
+cmd_stop() {
+    # remove the background service and its files
+    if [[ ! -f "$SERVICE_FILE" && ! -f "$LAUNCHER_WRAPPER" ]]; then log_info "No background service installed."; return 0; fi
+    if (( DRY_RUN )); then printf '  [DRY-RUN] systemctl disable --now %s ; rm %s %s ; systemctl daemon-reload\n' "$SERVICE_NAME" "$SERVICE_FILE" "$LAUNCHER_WRAPPER"; return 0; fi
+    confirm "Stop and remove the background launcher service?" || return 2
+    acquire_root
+    (( HAVE_ROOT )) || { log_fail "Root is required."; return 1; }
+    sudo systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
+    if [[ -f "${SERVICE_FILE}.toolkit-bak" ]]; then sudo mv -f -- "${SERVICE_FILE}.toolkit-bak" "$SERVICE_FILE"; else sudo rm -f -- "$SERVICE_FILE"; fi
+    if [[ -f "${LAUNCHER_WRAPPER}.toolkit-bak" ]]; then sudo mv -f -- "${LAUNCHER_WRAPPER}.toolkit-bak" "$LAUNCHER_WRAPPER"; else sudo rm -f -- "$LAUNCHER_WRAPPER"; fi
+    sudo rmdir "$LAUNCHER_DIR" 2>/dev/null || true
+    sudo systemctl daemon-reload
+    log_ok "Background service removed."
+    SUMMARY_NOTE="background launcher removed"
 }
 
 cmd_uninstall() {
@@ -266,6 +381,7 @@ cmd_uninstall() {
     [[ -n "$pkg" ]] || { log_info "XtMapper is not installed."; return 0; }
     if (( DRY_RUN )); then printf '  [DRY-RUN] adb uninstall %s\n' "$pkg"; return 0; fi
     confirm "Remove ${pkg} (and its profiles inside Android) from Waydroid?" || return 2
+    if [[ -f "$SERVICE_FILE" ]]; then cmd_stop || true; fi
     adb -s "$ADB_SERIAL" uninstall "$pkg" >/dev/null 2>&1 || adb -s "$ADB_SERIAL" shell pm uninstall --user 0 "$pkg" >/dev/null 2>&1 || { log_fail "Uninstall failed."; return 1; }
     log_ok "Removed ${pkg}."
     SUMMARY_NOTE="XtMapper removed"
@@ -284,11 +400,13 @@ run_menu() {
   [2] Install XtMapper nightly (native Waydroid capture)
   [3] Install XtMapper stable v2.6.1 (legacy Cage setup)
   [4] Open XtMapper in Waydroid (choose Input Mode > Waydroid)
-  [5] Start the host launcher (keep terminal open)
-  [6] Uninstall XtMapper
+  [5] Start the host launcher in the background (auto with Waydroid)
+  [6] Stop/remove the background launcher
+  [7] Run the launcher in this terminal (foreground)
+  [8] Uninstall XtMapper
   [0] Done
 EOF
-        read -r -p "  Select an option [0-6]: " pick || return 0
+        read -r -p "  Select an option [0-8]: " pick || return 0
         pick="$(sanitize_input "$pick")"
         rc=0; SUMMARY_NOTE=""
         case "$pick" in
@@ -297,9 +415,11 @@ EOF
             3) CHANNEL=stable; cmd_install || rc=$? ;;
             4) cmd_open || rc=$? ;;
             5) cmd_start || rc=$? ;;
-            6) cmd_uninstall || rc=$? ;;
+            6) cmd_stop || rc=$? ;;
+            7) cmd_start_foreground || rc=$? ;;
+            8) cmd_uninstall || rc=$? ;;
             0|q|Q) return 0 ;;
-            *) printf "  Invalid selection '%s'. Enter a number from 0 to 6.\n" "$pick"; continue ;;
+            *) printf "  Invalid selection '%s'. Enter a number from 0 to 8.\n" "$pick"; continue ;;
         esac
         (( rc == 0 || rc == 2 )) || log_warn "That action did not complete."
         press_enter_to_continue
@@ -331,6 +451,8 @@ main() {
             --install) ACTION=install ;;
             --stable) CHANNEL=stable ;;
             --start) ACTION=start ;;
+            --foreground) FOREGROUND=1 ;;
+            --stop) ACTION=stop ;;
             --open) ACTION=open ;;
             --uninstall) ACTION=uninstall ;;
             --dry-run|--check-only) DRY_RUN=1 ;;
@@ -364,7 +486,8 @@ main() {
     case "$ACTION" in
         diagnose)  cmd_diagnose || rc=$? ;;
         install)   cmd_install || rc=$? ;;
-        start)     cmd_start || rc=$? ;;
+        start)     if (( FOREGROUND )); then cmd_start_foreground || rc=$?; else cmd_start || rc=$?; fi ;;
+        stop)      cmd_stop || rc=$? ;;
         open)      cmd_open || rc=$? ;;
         uninstall) cmd_uninstall || rc=$? ;;
         menu)      run_menu ;;
