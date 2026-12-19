@@ -330,10 +330,8 @@ double_box_row() {
 
 print_highlight_box() {
     # Highlights the Android ID and registration URL (stderr in JSON mode).
-    local dest="/dev/stdout"
-    if (( JSON_MODE )); then
-        dest="/dev/stderr"
-    fi
+    # NOTE: use fd duplication (>&2), never >/dev/stdout: reopening /dev/stdout
+    # truncates regular files and would overwrite earlier output.
     local inner=$(( UI_WIDTH - 4 ))
     local steps=()
     steps=(
@@ -343,7 +341,7 @@ print_highlight_box() {
         "4. Relaunch: waydroid show-full-ui (open Play Store)"
     )
     local step="" line=""
-    {
+    _highlight_box_body() {
         printf '\n'
         printf '  %s╔%s╗%s\n' "$C_BORDER" "$(repeat_char '═' $(( UI_WIDTH - 2 )))" "$C_RESET"
         local title="GOOGLE PLAY CERTIFICATION"
@@ -366,7 +364,12 @@ print_highlight_box() {
             *)        double_box_row "Clipboard: unavailable (install wl-clipboard/xclip/xsel)." ;;
         esac
         printf '  %s╚%s╝%s\n' "$C_BORDER" "$(repeat_char '═' $(( UI_WIDTH - 2 )))" "$C_RESET"
-    } >"$dest"
+    }
+    if (( JSON_MODE )); then
+        _highlight_box_body >&2
+    else
+        _highlight_box_body
+    fi
 }
 
 print_plain_lines() {

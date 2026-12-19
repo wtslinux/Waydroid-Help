@@ -14,7 +14,7 @@ By default it installs the **GAPPS** image (Google Apps / Play Store) by running
 
 ```text
 waydroid-toolkit/
-├── script.sh                  # WIP entrypoint stub (routes here until modules are ready)
+├── script.sh                  # Categorized TUI menu (status strip + paginated tools)
 ├── lib/
 │   └── ui.sh                  # Shared TUI/spinner/animation helpers (sourced by scripts)
 ├── scripts/
