@@ -420,6 +420,8 @@ M=/debug_ramdisk/magisk
             # cloned /system/bin ends up mode 000 and every non-root service fails with "cannot execv ... Permission denied".
             chmod 0755 /debug_ramdisk/.magisk/worker /debug_ramdisk/.magisk/worker/system /debug_ramdisk/.magisk/worker/system/bin
             chmod 0755 /system/bin
+            # Apps and adb shell reach the daemon socket through this directory: it must be searchable by everyone (stock Magisk: 0711).
+            chmod 0711 /debug_ramdisk /debug_ramdisk/.magisk
             echo "after fix: $(ls -ld /system/bin)"
             grep -E ' /system(/bin)? ' /proc/mounts ;;
         service)       $M --service ;;
@@ -450,7 +452,7 @@ on post-fs-data
     symlink ./magisk64 /debug_ramdisk/su
     symlink ./magisk64 /debug_ramdisk/resetprop
     symlink ./magisk64 /debug_ramdisk/magiskpolicy
-    mkdir /debug_ramdisk/.magisk 0700
+    mkdir /debug_ramdisk/.magisk 0711
     mkdir /debug_ramdisk/.magisk/mirror 0700
     mkdir /debug_ramdisk/.magisk/block 0700
     mkdir /debug_ramdisk/.magisk/modules 0755
@@ -463,6 +465,7 @@ on post-fs-data
     copy /system/etc/init/magisk/stub.apk /debug_ramdisk/stub.apk
     chmod 0644 /debug_ramdisk/stub.apk
     exec -- /system/bin/sh /system/etc/init/magisk/stage.sh post-fs-data
+    chmod 0711 /debug_ramdisk/.magisk
     chmod 0755 /debug_ramdisk/.magisk/worker
     chmod 0755 /debug_ramdisk/.magisk/worker/system
     chmod 0755 /debug_ramdisk/.magisk/worker/system/bin
