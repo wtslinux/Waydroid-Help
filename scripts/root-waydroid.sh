@@ -396,6 +396,7 @@ on zygote-start
 on property:sys.boot_completed=1
     mkdir /data/adb/magisk 755
     exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --boot-complete
+    exec -- /system/bin/sh -c "if [ ! -e /data/data/com.topjohnwu.magisk ] && [ -f /system/etc/init/magisk/magisk.apk ]; then pm install /system/etc/init/magisk/magisk.apk; fi"
 
 on property:init.svc.zygote=restarting
     exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --zygote-restart
@@ -421,15 +422,20 @@ check_archive() {
     sz="$(stat -c %s -- "$f" 2>/dev/null || echo 0)"
     (( sz > 100000 && sz <= MAGISK_MAX_BYTES )) || { printf 'Archive size %s bytes is outside the sane range.\n' "$sz"; return 1; }
     unzip -tqq -- "$f" >/dev/null 2>&1 || { printf 'Archive failed the zip integrity test.\n'; return 2; }
+    local entries=""
+    entries="$(unzip -Z1 -- "$f" 2>/dev/null || true)"   # captured first: grep -q closing a pipe would SIGPIPE unzip under pipefail
     for e in "${REQUIRED_ENTRIES[@]}"; do
-        unzip -Z1 -- "$f" 2>/dev/null | grep -qx -- "$e" || { printf 'Archive lacks %s.\n' "$e"; return 3; }
+        grep -qxF -- "$e" <<<"$entries" || { printf 'Archive lacks %s.\n' "$e"; return 3; }
     done
     mkdir -p -- "$out"
     unzip -qq -o -j -d "$out" -- "$f" "${REQUIRED_ENTRIES[@]}" || return 1
     for e in "${REQUIRED_ENTRIES[@]}"; do
         [[ "$(head -c 4 -- "${out}/${e##*/}" | od -An -c | tr -d ' ')" == '177ELF' ]] || { printf '%s is not an ELF file.\n' "${e##*/}"; return 1; }
     done
-    unzip -qq -o -j -d "$out" -- "$f" lib/x86_64/libmagisk32.so assets/util_functions.sh assets/boot_patch.sh 2>/dev/null || true
+    local opt=""
+    for opt in lib/x86_64/libmagiskpolicy.so lib/x86/libmagisk32.so assets/util_functions.sh assets/boot_patch.sh; do
+        grep -qxF -- "$opt" <<<"$entries" && { unzip -qq -o -j -d "$out" -- "$f" "$opt" 2>/dev/null || true; }
+    done
     return 0
 }
 
@@ -462,7 +468,12 @@ install_overlay_files() {
     [[ -f "${x}/libmagisk32.so" ]] && { sudo install -m 0755 -- "${x}/libmagisk32.so" "${d}/magisk32" || return 1; }
     sudo install -m 0755 -- "${x}/libmagiskinit.so" "${d}/magiskinit" || return 1
     sudo install -m 0755 -- "${x}/libbusybox.so" "${d}/busybox" || return 1
-    sudo ln -sf -- magiskinit "${d}/magiskpolicy" || return 1
+    if [[ -f "${x}/libmagiskpolicy.so" ]]; then
+        sudo install -m 0755 -- "${x}/libmagiskpolicy.so" "${d}/magiskpolicy" || return 1
+    else
+        sudo ln -sf -- magiskinit "${d}/magiskpolicy" || return 1
+    fi
+    [[ -f "${x}/../magisk.apk" ]] && { sudo install -m 0644 -- "${x}/../magisk.apk" "${d}/magisk.apk" || return 1; }
     [[ -f "${x}/util_functions.sh" ]] && { sudo install -m 0644 -- "${x}/util_functions.sh" "${d}/util_functions.sh" || return 1; }
     [[ -f "${x}/boot_patch.sh" ]] && { sudo install -m 0644 -- "${x}/boot_patch.sh" "${d}/boot_patch.sh" || return 1; }
     tmprc="${x}/config"
@@ -486,6 +497,15 @@ rollback_install() {
 }
 
 cmd_magisk() {
+    # Wrapper: the /tmp work dir (downloaded archive, extracted binaries) is removed as soon as the attempt ends.
+    local rc=0
+    cmd_magisk_run || rc=$?
+    if [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then rm -rf -- "$TMP_DIR"; fi
+    TMP_DIR=""
+    return "$rc"
+}
+
+cmd_magisk_run() {
     local workdir="" arch="" url="" file="" xdir="" rc=0 src=""
     SU_OUTPUT=""
     compat_check
