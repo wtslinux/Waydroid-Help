@@ -53,7 +53,7 @@ IMAGES_DIR="${WAYDROID_IMAGES_DIR:-${WAYDROID_DATA_DIR}/images}"   # read-only: 
 SERVICE_NAME="waydroid-container.service"
 PROC_FILESYSTEMS="${PROC_FILESYSTEMS:-/proc/filesystems}"
 RESTART_WAIT_SECS="${RESTART_WAIT_SECS:-90}"
-BOOT_WAIT_SECS="${BOOT_WAIT_SECS:-90}"
+BOOT_WAIT_SECS="${BOOT_WAIT_SECS:-150}"
 
 STATE_DIR="${WAYDROID_TOOLKIT_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/waydroid-toolkit}/root"
 BACKUP_ROOT="${STATE_DIR}/backups"
@@ -351,6 +351,8 @@ collect_failure_logs() {
         printf '== overlay files seen by android\n'; gsh 'ls -la /system/etc/init/magisk 2>&1; ls /system/etc/init/magisk.rc 2>&1'
         printf '== logcat (magisk)\n'; gsh 'logcat -d 2>/dev/null | grep -i -E "magisk|su:" | tail -60'
         printf '== dmesg (init)\n'; gsh 'dmesg 2>/dev/null | grep -i -E "init: .*(magisk|debug_ramdisk|exec)" | tail -40'
+        printf '== magisk-toolkit.log (written by the init script)\n'; gsh 'cat /data/local/tmp/magisk-toolkit.log 2>&1 | tail -80'
+        printf '== host waydroid.log (container start)\n'; sudo tail -n 40 /var/lib/waydroid/waydroid.log 2>/dev/null
         printf '== su attempt\n'; gsh 'su -c id 2>&1; /debug_ramdisk/su -c id 2>&1'
     } >"$f" 2>&1 || true
     chmod 600 "$f" 2>/dev/null || true
@@ -396,6 +398,31 @@ cmd_root_shell() {
 # Tier 2
 # ---------------------------------------------------------------------------
 
+stage_script() {
+    cat <<'STEOF'
+#!/system/bin/sh
+# waydroid-toolkit: runs one Magisk boot stage and logs everything (read with: adb shell cat /data/local/tmp/magisk-toolkit.log)
+LOG=/data/local/tmp/magisk-toolkit.log
+M=/debug_ramdisk/magisk
+{
+    echo "== stage $1 at $(date) uid=$(id -u)"
+    if [ "$1" = post-fs-data ]; then
+        ls -la /debug_ramdisk /debug_ramdisk/.magisk 2>&1
+        $M -V 2>&1
+    fi
+    case "$1" in
+        post-fs-data)  $M --post-fs-data ;;
+        service)       $M --service ;;
+        boot-complete) $M --boot-complete
+                       if [ ! -e /data/data/com.topjohnwu.magisk ] && [ -f /system/etc/init/magisk/magisk.apk ]; then
+                           pm install /system/etc/init/magisk/magisk.apk
+                       fi ;;
+    esac
+    echo "== stage $1 rc=$?"
+} >>"$LOG" 2>&1
+STEOF
+}
+
 rc_content() {
     # Mirrors what magiskinit does on a patched boot ramdisk, for official Magisk (26.x has no --setup-sbin and
     # no --auto-selinux): tmpfs on /debug_ramdisk (this image has no /sbin), binaries + symlinks + .magisk dirs,
@@ -422,24 +449,21 @@ on post-fs-data
     chmod 0755 /debug_ramdisk/.magisk/busybox/busybox
     copy /system/etc/init/magisk/config /debug_ramdisk/.magisk/config
     mkdir /data/adb 0700
-    rm /dev/.magisk_unblock
-    exec -- /debug_ramdisk/magisk --post-fs-data
-    wait /dev/.magisk_unblock 40
-    rm /dev/.magisk_unblock
+    # Never block Android's init on Magisk: every step runs in the background through stage.sh, which logs to a file.
+    exec_background -- /system/bin/sh /system/etc/init/magisk/stage.sh post-fs-data
 
 on zygote-start
-    exec -- /debug_ramdisk/magisk --service
+    exec_background -- /system/bin/sh /system/etc/init/magisk/stage.sh service
 
 on property:sys.boot_completed=1
     mkdir /data/adb/magisk 755
-    exec -- /debug_ramdisk/magisk --boot-complete
-    exec -- /system/bin/sh -c "if [ ! -e /data/data/com.topjohnwu.magisk ] && [ -f /system/etc/init/magisk/magisk.apk ]; then pm install /system/etc/init/magisk/magisk.apk; fi"
+    exec_background -- /system/bin/sh /system/etc/init/magisk/stage.sh boot-complete
 
 on property:init.svc.zygote=restarting
-    exec -- /debug_ramdisk/magisk --zygote-restart
+    exec_background -- /debug_ramdisk/magisk --zygote-restart
 
 on property:init.svc.zygote=stopped
-    exec -- /debug_ramdisk/magisk --zygote-restart
+    exec_background -- /debug_ramdisk/magisk --zygote-restart
 RCEOF
 }
 
@@ -516,6 +540,9 @@ install_overlay_files() {
     tmprc="${x}/config"
     printf 'RECOVERYMODE=false\n' >"$tmprc"
     sudo install -m 0644 -- "$tmprc" "${d}/config" || return 1
+    tmprc="${x}/stage.sh"
+    stage_script >"$tmprc"
+    sudo install -m 0755 -- "$tmprc" "${d}/stage.sh" || return 1
     tmprc="${x}/magisk.rc"
     rc_content >"$tmprc"
     sudo install -m 0644 -- "$tmprc" "${OVERLAY_DIR}/${OV_MAGISK_RC}" || return 1
@@ -616,6 +643,7 @@ cmd_magisk_run() {
     fi
     printf '  Container is RUNNING. Waiting for Android to finish booting (up to %ss)...\n' "$BOOT_WAIT_SECS"
     if ! wait_boot_completed; then
+        collect_failure_logs
         rollback_install "Android did not finish booting"
         return 1
     fi
