@@ -18,7 +18,8 @@ waydroid-toolkit/
 ├── lib/
 │   └── ui.sh                  # Shared TUI/spinner/animation helpers (sourced by scripts)
 ├── scripts/
-│   └── install-waydroid.sh    # GAPPS-enabled installer (this document)
+│   ├── install-waydroid.sh    # GAPPS-enabled installer (this document)
+│   └── play-register.sh       # Extract + highlight android_id for Play registration
 ├── configs/
 │   └── .gitkeep               # Future config files
 ├── assets/
@@ -187,6 +188,31 @@ Then, manually (the installer never submits anything to a browser):
 3. Relaunch and re-verify: `waydroid show-full-ui`, then open the Play Store.
 
 The Play Store will not work reliably until this device ID is registered.
+
+#### Helper script: `scripts/play-register.sh`
+
+`play-register.sh` reuses the same animated TUI (`lib/ui.sh` spinners, step tracker, badges, boxes; pure-Bash fallback if the library is missing) and prints a prominent double-bordered box:
+
+```text
+╔══════════════════════════════════════════════════════════════╗
+║ ENTER THIS CODE -> <your-android-id>                         ║
+║ REGISTER AT:                                                 ║
+║ https://www.google.com/android/uncertified/                  ║
+╚══════════════════════════════════════════════════════════════╝
+```
+
+```bash
+bash -n scripts/play-register.sh
+
+./scripts/play-register.sh                 # query running GAPPS session, highlight ID + URL
+./scripts/play-register.sh --check-only    # state checks only (binary/image/service/session)
+./scripts/play-register.sh --id <16-hex>   # skip the query and highlight a known ID
+./scripts/play-register.sh --json          # JSON only on stdout (TUI on stderr)
+./scripts/play-register.sh --quiet         # only the ID and URL lines
+./scripts/play-register.sh --no-anim       # static UI (also automatic when piped / NO_COLOR)
+```
+
+It checks install/service/session state with animated status lines, extracts `android_id` from `gservices.db` (with clear guidance for missing `sqlite3`, a locked/uninitialized database, or microG-only setups), and copies the ID to the clipboard via `wl-copy`, `xclip`, or `xsel` when available (disable with `--no-clipboard`). Registration itself is always manual.
 
 ### Optional extras
 
