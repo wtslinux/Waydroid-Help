@@ -13,6 +13,14 @@
 #   [N]/[P]  next / previous page (when there is more than one page)
 #   [0]      exit (or back, from the category list)
 #
+# The "Install & Repair" category starts with a smart flow: it first runs a
+# quick state/health scan (installed? broken/partial? corrupt image?
+# service/network/drop-in issues?). Not installed -> fresh Install. Healthy
+# -> Reinstall / Repair / Cancel. Issues found -> the exact problems are
+# listed and you choose Repair (recommended), Reinstall from scratch,
+# Network/Kernel Fix, or Cancel. A separate Repair Waydroid entry runs
+# scripts/repair-waydroid.sh directly.
+#
 # Usage: ./script.sh [--no-anim] [--yes] [--check-only]
 #
 # Shared TUI helpers live in lib/ui.sh (sourced via a path resolved from this
@@ -25,7 +33,7 @@
 set -Eeuo pipefail
 
 SCRIPT_NAME="script.sh"
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 # Caller-provided values read by lib/ui.sh (must be set before sourcing it).
 SYSTEM_TYPE=""
 MODE_DESCRIPTION="toolkit menu  ·  pick a tool to run"
@@ -159,12 +167,18 @@ NO_ANIM="${NO_ANIM:-0}"
 PAGE_SIZE=9
 SERVICE_NAME="waydroid-container.service"
 WAYDROID_CFG="${WAYDROID_CFG:-/var/lib/waydroid/waydroid.cfg}"
+WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-/var/lib/waydroid/images}"
+WAYDROID_ROOTFS_DIR="${WAYDROID_ROOTFS_DIR:-/var/lib/waydroid/rootfs}"
+DROPIN_DIR="${DROPIN_DIR:-/etc/systemd/system/waydroid-container.service.d}"
+WAYDROID_NET_SCRIPT="${WAYDROID_NET_SCRIPT:-/usr/lib/waydroid/data/scripts/waydroid-net.sh}"
+DPKG_INFO_DIR="${DPKG_INFO_DIR:-/var/lib/dpkg/info}"
+SYS_MODULE_DIR="${SYS_MODULE_DIR:-/sys/module}"
 
-CATEGORIES=("Core Setup" "Google & Apps" "Desktop & Tweaks" "System & Repo")
+CATEGORIES=("Install & Repair" "Google & Apps" "Desktop & Tweaks" "System & Repo")
 
 # Items are stored as "label|path-or-action|kind" per category.
 declare -A CAT_ITEMS=()
-CAT_ITEMS["Core Setup"]=$'Install/Repair Waydroid|scripts/install-waydroid.sh|tool\nFix Network/Kernel|scripts/fix-waydroid-net.sh|tool\nGoogle Image/GApps Setup|scripts/install-gapps-image.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
+CAT_ITEMS["Install & Repair"]=$'Install & Repair Waydroid|install-repair|action\nRepair Waydroid|scripts/repair-waydroid.sh|tool\nFix Network/Kernel|scripts/fix-waydroid-net.sh|tool\nGoogle Image/GApps Setup|scripts/install-gapps-image.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
 CAT_ITEMS["Google & Apps"]=$'Google Play Certification / Android ID|scripts/play-register.sh|tool\nDebloat Unwanted Apps|scripts/debloat-gapps.sh|tool'
 CAT_ITEMS["Desktop & Tweaks"]=$'Hide/Restore Desktop Shortcuts|scripts/hide-shortcuts.sh|tool\nARM Translator Guide|scripts/arm-translator.sh|tool'
 CAT_ITEMS["System & Repo"]=$'Re-run System Detection|redetect|action\nCheck Script Health|health|action'
@@ -180,6 +194,13 @@ SYS_DISPLAY=""
 SYS_WAYDROID=""
 SYS_IMAGE=""
 SYS_SERVICE=""
+
+# Quick Install & Repair scan state (populated by wp_scan_state).
+WP_INSTALLED=0
+WP_BIN_OK=0
+WP_STATE=""        # not-installed | healthy | issues
+WP_ISSUES=()
+WP_SERVICE_STATE="unknown"
 
 usage() {
     cat <<EOF
@@ -596,6 +617,331 @@ action_diagnostics() {
 }
 
 # ---------------------------------------------------------------------------
+# Install & Repair: quick state/health scan + routed choices
+#
+# This is a FAST scan (sizes, magic bytes, dpkg audit, service/bridge/module
+# presence). scripts/repair-waydroid.sh re-checks everything deeply
+# (squashfs listing, e2fsck) before acting. Issue labels intentionally
+# match repair-waydroid.sh wording.
+# ---------------------------------------------------------------------------
+
+wp_image_quick_ok() {
+    # $1 = image file: present, >= 1 MiB, and squashfs/ext/f2fs magic.
+    local f="$1" size=0 hex=""
+    [[ -f "$f" ]] || return 1
+    size="$(stat -c%s -- "$f" 2>/dev/null || echo 0)"
+    (( size >= 1048576 )) || return 1
+    hex="$(head -c 4 -- "$f" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
+    [[ "$hex" == "68737173" ]] && return 0    # squashfs "hsqs"
+    hex="$(dd if="$f" bs=1 skip=1080 count=2 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
+    [[ "$hex" == "53ef" ]] && return 0        # ext2/3/4 magic 0xEF53
+    hex="$(dd if="$f" bs=1 skip=1024 count=4 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
+    [[ "$hex" == "1020f5f2" ]]                # f2fs magic
+}
+
+wp_dropin_is_broken() {
+    # $1 = drop-in file. True when empty/unreadable/malformed/conflicting.
+    local f="$1" line="" trimmed="" vals=""
+    [[ -s "$f" && -r "$f" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [[ -z "$trimmed" || "$trimmed" == \#* || "$trimmed" == \[*\] ]] && continue
+        [[ "$trimmed" =~ ^[A-Za-z][A-Za-z0-9]*= ]] || return 0
+    done < "$f"
+    vals="$(grep -oE 'LXC_USE_NFT=(true|false)' "$f" 2>/dev/null | sort -u || true)"
+    if [[ "$vals" == *"LXC_USE_NFT=true"* && "$vals" == *"LXC_USE_NFT=false"* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+wp_netscript_patched_no_backup() {
+    # True when waydroid-net.sh differs from the packaged copy and no usable
+    # .bak exists. Uses dpkg md5sums when available (Debian family).
+    local bak="${WAYDROID_NET_SCRIPT}.bak" expected="" actual=""
+    [[ -f "$WAYDROID_NET_SCRIPT" ]] || return 1
+    if [[ -f "$bak" && -s "$bak" ]] && head -n 1 "$bak" 2>/dev/null | grep -q '^#!'; then
+        return 1    # usable backup exists; patched-but-backed-up is fine
+    fi
+    if [[ -r "${DPKG_INFO_DIR}/waydroid.md5sums" ]] && command -v md5sum >/dev/null 2>&1; then
+        expected="$(awk '$2 ~ /waydroid-net\.sh$/ {print $1; exit}' "${DPKG_INFO_DIR}/waydroid.md5sums" 2>/dev/null || true)"
+        if [[ -n "$expected" ]]; then
+            actual="$(md5sum -- "$WAYDROID_NET_SCRIPT" 2>/dev/null | awk '{print $1}')"
+            [[ -n "$actual" && "$actual" != "$expected" ]]
+            return $?
+        fi
+    fi
+    return 1
+}
+
+wp_kernel_module_ok() {
+    # Loaded, or built-in (=y). Loadable-but-unloaded counts as not ok here
+    # (the network fix script loads + persists it).
+    local mod="$1" key="$2" cfg=""
+    [[ -d "${SYS_MODULE_DIR}/${mod}" ]] && return 0
+    cfg="/boot/config-$(uname -r 2>/dev/null)"
+    [[ -r "$cfg" ]] && grep -Eq "^${key}=y$" "$cfg" 2>/dev/null
+}
+
+wp_scan_state() {
+    # Populates WP_INSTALLED / WP_STATE / WP_ISSUES / WP_SERVICE_STATE.
+    WP_ISSUES=()
+    WP_INSTALLED=0
+    WP_BIN_OK=0
+    WP_SERVICE_STATE="unknown"
+
+    local bin="" pkg_ok=0 cfg=0 anyimg=0 status=""
+    bin="$(command -v waydroid 2>/dev/null || true)"
+    if [[ -n "$bin" && -x "$bin" ]]; then
+        # Executable presence alone is not enough: it must actually run.
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 5 "$bin" --version >/dev/null 2>&1 && WP_BIN_OK=1
+        else
+            WP_BIN_OK=1
+        fi
+    fi
+
+    if command -v dpkg-query >/dev/null 2>&1; then
+        status="$(dpkg-query -W -f='${Status}' waydroid 2>/dev/null || true)"
+        [[ "$status" == "install ok installed" ]] && pkg_ok=1
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Q waydroid >/dev/null 2>&1 && pkg_ok=1
+    elif command -v rpm >/dev/null 2>&1; then
+        rpm -q waydroid >/dev/null 2>&1 && pkg_ok=1
+    fi
+
+    [[ -f "$WAYDROID_CFG" ]] && cfg=1
+    if [[ -f "${WAYDROID_IMAGES_DIR}/system.img" || -f "${WAYDROID_IMAGES_DIR}/vendor.img" ]]; then
+        anyimg=1
+    fi
+
+    if (( WP_BIN_OK || pkg_ok || cfg || anyimg )); then
+        WP_INSTALLED=1
+    else
+        WP_STATE="not-installed"
+        return 0
+    fi
+
+    # Broken package-manager state.
+    if command -v dpkg >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1; then
+        local audit="" dstatus=""
+        audit="$(dpkg --audit 2>/dev/null || true)"
+        dstatus="$(dpkg-query -W -f='${db:Status-Status}' waydroid 2>/dev/null || true)"
+        if [[ -n "$audit" || "$dstatus" == "unpacked" || "$dstatus" == "half-installed" \
+            || "$dstatus" == "half-configured" || "$dstatus" == "triggers-awaited" \
+            || "$dstatus" == "triggers-pending" ]]; then
+            WP_ISSUES+=("Broken dpkg state")
+        fi
+    fi
+
+    (( WP_BIN_OK )) || WP_ISSUES+=("Waydroid binary missing")
+
+    # Images.
+    if (( cfg )); then
+        local img=""
+        for img in system vendor; do
+            if [[ ! -f "${WAYDROID_IMAGES_DIR}/${img}.img" ]]; then
+                WP_ISSUES+=("Missing ${img} image")
+            elif ! wp_image_quick_ok "${WAYDROID_IMAGES_DIR}/${img}.img"; then
+                WP_ISSUES+=("Corrupt ${img} image")
+            fi
+        done
+        [[ -d "$WAYDROID_ROOTFS_DIR" ]] || WP_ISSUES+=("Incomplete image: rootfs missing")
+    elif (( pkg_ok )) && (( anyimg == 0 )); then
+        WP_ISSUES+=("Waydroid config/images missing (partial install)")
+    fi
+
+    # Service + bridge.
+    local svc_enabled=0 svc_active=0
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null && svc_enabled=1
+        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null && svc_active=1
+        WP_SERVICE_STATE="$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo unknown)"
+        (( svc_enabled )) || WP_ISSUES+=("${SERVICE_NAME} not enabled")
+        (( svc_active )) || WP_ISSUES+=("${SERVICE_NAME} not active")
+    fi
+    if (( svc_active )) && command -v ip >/dev/null 2>&1; then
+        ip link show waydroid0 >/dev/null 2>&1 || WP_ISSUES+=("Missing/stale waydroid0 bridge")
+    fi
+
+    # systemd drop-ins + mismatch with the packaged network script.
+    local f="" nft_true=0
+    for f in "${DROPIN_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        if wp_dropin_is_broken "$f"; then
+            WP_ISSUES+=("Broken systemd drop-in: ${f##*/}")
+        fi
+        if grep -Eq '^[[:space:]]*Environment="?LXC_USE_NFT=true"?' "$f" 2>/dev/null; then
+            nft_true=1
+        fi
+    done
+    if (( nft_true )) && [[ -f "$WAYDROID_NET_SCRIPT" ]] \
+        && grep -Eq '^[[:space:]]*LXC_USE_NFT="false"' "$WAYDROID_NET_SCRIPT" 2>/dev/null; then
+        WP_ISSUES+=("Service/network drop-in mismatch")
+    fi
+
+    # Packaged network script.
+    if (( pkg_ok )) && [[ ! -f "$WAYDROID_NET_SCRIPT" ]]; then
+        WP_ISSUES+=("waydroid-net.sh missing")
+    fi
+    if wp_netscript_patched_no_backup; then
+        WP_ISSUES+=("Patched waydroid-net.sh without clean backup")
+    fi
+
+    # Kernel network modules (full set is owned by fix-waydroid-net.sh).
+    wp_kernel_module_ok nf_tables CONFIG_NF_TABLES || WP_ISSUES+=("Kernel network module not loaded: nf_tables")
+    wp_kernel_module_ok ip_tables CONFIG_IP_NF_FILTER || WP_ISSUES+=("Kernel network module not loaded: ip_tables")
+    wp_kernel_module_ok iptable_nat CONFIG_IP_NF_NAT || WP_ISSUES+=("Kernel network module not loaded: iptable_nat")
+
+    if (( ${#WP_ISSUES[@]} > 0 )); then
+        WP_STATE="issues"
+    else
+        WP_STATE="healthy"
+    fi
+    return 0
+}
+
+wp_print_scan() {
+    box_top "Install & Repair — State Scan" ""
+    case "$WP_STATE" in
+        not-installed) box_row "State: not installed" ;;
+        healthy)       box_row "State: installed, no issues detected" ;;
+        *)             box_row "State: installed, ${#WP_ISSUES[@]} issue(s) detected" ;;
+    esac
+    box_row "$(fit_text "Waydroid: ${SYS_WAYDROID:-unknown}" $(( UI_WIDTH - 4 )))"
+    box_row "$(fit_text "Image: ${SYS_IMAGE:-NONE}" $(( UI_WIDTH - 4 )))"
+    box_row "$(fit_text "Service: ${WP_SERVICE_STATE}" $(( UI_WIDTH - 4 )))"
+    box_divider
+    if (( ${#WP_ISSUES[@]} > 0 )); then
+        box_row "Detected problems:"
+        local iss=""
+        for iss in "${WP_ISSUES[@]}"; do
+            box_row "$(fit_text "• ${iss}" $(( UI_WIDTH - 4 )))"
+        done
+    elif [[ "$WP_STATE" == "healthy" ]]; then
+        box_row "No issues detected."
+    else
+        box_row "Nothing installed yet — fresh install recommended."
+    fi
+    box_bottom
+    printf '\n'
+}
+
+wp_print_choices() {
+    case "$WP_STATE" in
+        not-installed)
+            printf '  [1] Install Waydroid (fresh install)\n'
+            ;;
+        healthy)
+            printf '  [1] Reinstall Waydroid (clean uninstall + fresh install)\n'
+            printf '  [2] Repair Waydroid (full scan & targeted fixes)\n'
+            ;;
+        *)
+            printf '  [1] Repair detected issues (recommended)\n'
+            printf '  [2] Reinstall from scratch (clean uninstall + fresh install)\n'
+            printf '  [3] Run Network/Kernel Fix (scripts/fix-waydroid-net.sh)\n'
+            ;;
+    esac
+    printf '  [0] Cancel\n'
+}
+
+wp_launch_install() {
+    collect_fwd "scripts/install-waydroid.sh"
+    launch_tool "Install Waydroid" "scripts/install-waydroid.sh" "${FWD_ARGS[@]}"
+}
+
+wp_launch_repair() {
+    collect_fwd "scripts/repair-waydroid.sh"
+    launch_tool "Repair Waydroid" "scripts/repair-waydroid.sh" "${FWD_ARGS[@]}"
+}
+
+wp_launch_netfix() {
+    collect_fwd "scripts/fix-waydroid-net.sh"
+    launch_tool "Network/Kernel Fix" "scripts/fix-waydroid-net.sh" "${FWD_ARGS[@]}"
+}
+
+wp_launch_reinstall() {
+    collect_fwd "scripts/uninstall-waydroid.sh"
+    local rc=0
+    launch_tool "Uninstall Waydroid (clean)" "scripts/uninstall-waydroid.sh" "${FWD_ARGS[@]}" || rc=$?
+    if (( rc != 0 )); then
+        log_warn "Uninstall exited with code ${rc}; aborting the fresh install step."
+        return $rc
+    fi
+    wp_launch_install
+}
+
+action_install_repair() {
+    # Smart Install & Repair flow. Caller has left the alternate screen.
+    detect_system_summary
+    wp_scan_state
+    wp_print_scan
+
+    if (( CHECK_ONLY )); then
+        log_info "--check-only: state report only; nothing was launched."
+        return 0
+    fi
+
+    local choice=""
+    if (( ASSUME_YES )); then
+        case "$WP_STATE" in
+            not-installed) choice="1" ;;
+            issues)        choice="1" ;;
+            *)             choice="0" ;;   # healthy: nothing to fix by default
+        esac
+        log_info "--yes specified; proceeding with the recommended choice [${choice}]."
+    else
+        wp_print_choices
+        # TTY full-screen menu reads single keys; line mode reads a line.
+        # (Mixing a line read here would swallow type-ahead keys meant for
+        # the pause/menu reads that follow.)
+        if is_tty_input; then
+            printf '  Select: '
+            local key_raw=""
+            IFS= read -rsn1 key_raw || key_raw=""
+            printf '\n'
+            choice="$(printf '%s' "$key_raw" | tr '[:upper:]' '[:lower:]')"
+        else
+            local line=""
+            if ! read -r -p "  Select: " line; then
+                line="0"
+            fi
+            line="$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')"
+            choice="${line:0:1}"
+        fi
+    fi
+
+    case "$WP_STATE" in
+        not-installed)
+            case "$choice" in
+                1) wp_launch_install ;;
+                0|"") log_info "Cancelled; nothing was changed." ;;
+                *) log_warn "Unknown choice '${choice}'. Cancelled; nothing was changed." ;;
+            esac
+            ;;
+        healthy)
+            case "$choice" in
+                1) wp_launch_reinstall ;;
+                2) wp_launch_repair ;;
+                0|"") log_info "Cancelled; nothing was changed." ;;
+                *) log_warn "Unknown choice '${choice}'. Cancelled; nothing was changed." ;;
+            esac
+            ;;
+        *)
+            case "$choice" in
+                1) wp_launch_repair ;;
+                2) wp_launch_reinstall ;;
+                3) wp_launch_netfix ;;
+                0|"") log_info "Cancelled; nothing was changed." ;;
+                *) log_warn "Unknown choice '${choice}'. Cancelled; nothing was changed." ;;
+            esac
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Tool execution
 # ---------------------------------------------------------------------------
 
@@ -607,6 +953,10 @@ forward_args_for() {
         scripts/install-waydroid.sh)
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
+            ;;
+        scripts/repair-waydroid.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--dry-run"
             ;;
         scripts/fix-waydroid-net.sh)
             (( ASSUME_YES )) && printf '%s\n' "--yes"
@@ -629,6 +979,44 @@ forward_args_for() {
     return 0
 }
 
+FWD_ARGS=()
+
+collect_fwd() {
+    # Populate FWD_ARGS with the forwarded flags for a tool path.
+    FWD_ARGS=()
+    local f=""
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && FWD_ARGS+=("$f")
+    done < <(forward_args_for "$1")
+}
+
+launch_tool() {
+    # $1 = label, $2 = relative path, rest = args. Assumes the alternate
+    # screen has already been left (child owns the normal screen).
+    # Returns the child exit code.
+    local label="$1" path="$2"
+    shift 2
+    local abs="${TOOLKIT_ROOT}/${path}"
+    if [[ ! -f "$abs" ]]; then
+        log_warn "'${label}' is not available yet (${path} is planned; coming soon)."
+        return 1
+    fi
+    log_step "Launching: ${label}"
+    printf '  %s' "$path"
+    if (( $# > 0 )); then
+        printf ' %s' "$*"
+    fi
+    printf '\n'
+    local rc=0
+    bash "$abs" "$@" || rc=$?
+    if (( rc == 0 )); then
+        log_ok "'${label}' finished successfully."
+    else
+        log_warn "'${label}' exited with code ${rc}."
+    fi
+    return $rc
+}
+
 run_selected() {
     # $1 = index into CURRENT_ITEMS
     local idx="$1"
@@ -637,6 +1025,19 @@ run_selected() {
 
     if [[ "$kind" == "action" ]]; then
         case "$path" in
+            install-repair)
+                # Smart state-aware flow; runs on the normal screen so the
+                # scan report and child tools scroll naturally.
+                if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
+                local rc=0
+                action_install_repair || rc=$?
+                if (( rc != 0 )); then
+                    log_warn "Install & Repair finished with issues (exit ${rc})."
+                fi
+                pause_return
+                if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+                detect_system_summary
+                ;;
             redetect)
                 action_redetect
                 ;;
@@ -676,29 +1077,13 @@ run_selected() {
         return 0
     fi
 
-    local -a fwd=()
-    local f=""
-    while IFS= read -r f; do
-        [[ -n "$f" ]] && fwd+=("$f")
-    done < <(forward_args_for "$path")
+    collect_fwd "$path"
 
     # Clean handoff: leave the alternate screen so the child tool owns the
     # normal screen (its own wizard may enter alt-screen itself), then
     # re-enter and redraw the same category/page when it returns.
     if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
-    log_step "Launching: ${label}"
-    printf '  %s' "$path"
-    if (( ${#fwd[@]} > 0 )); then
-        printf ' %s' "${fwd[*]}"
-    fi
-    printf '\n'
-    local rc=0
-    bash "$abs" "${fwd[@]}" || rc=$?
-    if (( rc == 0 )); then
-        log_ok "'${label}' finished successfully."
-    else
-        log_warn "'${label}' exited with code ${rc}."
-    fi
+    launch_tool "$label" "$path" "${FWD_ARGS[@]}" || true
     pause_return
     detect_system_summary
     if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi

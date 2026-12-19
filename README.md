@@ -8,7 +8,7 @@
 
 `install-waydroid.sh` is a safe, idempotent installer for [Waydroid](https://waydro.id/) on Linux desktops. It checks compatibility first, explains every change, asks for confirmation, and includes a clean terminal UI with an ASCII banner, step progress tracker, live spinners, a color-coded pre-flight table, and summary boxes.
 
-Responsibilities are split cleanly: the core installer only installs the Waydroid package and service. Network/kernel remediation lives in `scripts/fix-waydroid-net.sh`, and Google image (GAPPS) provisioning lives in `scripts/install-gapps-image.sh`. No Google binaries are bundled; Waydroid fetches images itself.
+Responsibilities are split cleanly: the core installer only installs the Waydroid package and service. Network/kernel remediation lives in `scripts/fix-waydroid-net.sh`, Google image (GAPPS) provisioning lives in `scripts/install-gapps-image.sh`, and broken-state detection/repair lives in `scripts/repair-waydroid.sh`. No Google binaries are bundled; Waydroid fetches images itself.
 
 ## Repository layout
 
@@ -19,6 +19,7 @@ waydroid-toolkit/
 │   └── ui.sh                  # Shared TUI/spinner/animation helpers (sourced by scripts)
 ├── scripts/
 │   ├── install-waydroid.sh    # Core installer: package + service only
+│   ├── repair-waydroid.sh     # Broken-state detection + targeted repair
 │   ├── fix-waydroid-net.sh    # Network/kernel fixes (nft drop-in, modules, probe)
 │   ├── install-gapps-image.sh # GAPPS/VANILLA image provisioning + UI launch
 │   ├── uninstall-waydroid.sh  # Safe removal (dry-run by default preview)
@@ -67,6 +68,39 @@ Google image provisioning no longer lives in the core installer. Use `scripts/in
 
 Switching an existing VANILLA install to GAPPS stops `waydroid-container.service` first and warns that app data may be reset; decline and the existing image is kept. `--check-only` reports install/image/service/session state without changes.
 
+## Install & Repair: state scan, menu routing, and the repair script
+
+The first category in `script.sh` is now **Install & Repair**. Its first entry runs a quick state/health scan (installed? broken/partial? corrupt image? service/network/drop-in/kernel issues?) and routes by result:
+
+| Scan result | Choices offered |
+|---|---|
+| Not installed | **[1] Install Waydroid** (fresh install via `install-waydroid.sh`), [0] Cancel |
+| Installed, no issues | [1] Reinstall (clean uninstall + fresh install), [2] Repair (full scan & targeted fixes), [0] Cancel |
+| Issues detected | The exact problems are listed (e.g. `Corrupt system image`, `Broken dpkg state`, `Service/network drop-in mismatch`), then [1] **Repair detected issues (recommended)**, [2] Reinstall from scratch, [3] Run Network/Kernel Fix (`fix-waydroid-net.sh`), [0] Cancel |
+
+A separate **Repair Waydroid** entry launches `scripts/repair-waydroid.sh` directly. Menu `--check-only` prints the scan report only; menu `--yes` picks the recommended choice per state (healthy installs are left alone).
+
+The repair script detects *real* breakage (not just "restart the service") and applies a targeted fix per issue, delegating to the owning script:
+
+| Detected issue | Targeted repair |
+|---|---|
+| Missing/non-running `waydroid` binary; `waydroid-net.sh` missing | Reinstall package via `install-waydroid.sh` |
+| Broken dpkg state (`dpkg --audit`, half-configured packages) | `sudo dpkg --configure -a`, then `apt-get -y -f install` if still broken |
+| Corrupt/truncated `system.img`/`vendor.img` (zero/tiny, unknown magic, failed squashfs superblock/listing or ext `e2fsck` checks) | **Quarantine** the file to `/var/lib/waydroid/images/.quarantine-<timestamp>/` (moved, never silently reused or deleted), then re-download via `install-gapps-image.sh --download --force-reinit` — its own explicit confirmation (app data may reset) |
+| Missing image / missing rootfs | Download via `install-gapps-image.sh --download` |
+| Broken/stale systemd drop-ins (empty, malformed, conflicting `LXC_USE_NFT`) | Back up to `*.broken-<timestamp>`, remove, `daemon-reload`, restart service |
+| Patched `waydroid-net.sh` (vs. dpkg-shipped copy) without a clean `.bak` | Back up the live script to `waydroid-net.sh.bak` first (rollback point for `fix-waydroid-net.sh --restore`) |
+| Service not enabled/active | `systemctl enable --now waydroid-container.service` |
+| Missing `waydroid0` bridge, unloaded kernel network modules, drop-in mismatch | Delegated to `scripts/fix-waydroid-net.sh` (offered at the end; never duplicated here) |
+
+```bash
+./scripts/repair-waydroid.sh --dry-run   # detection + plan only; changes nothing
+./scripts/repair-waydroid.sh             # interactive: confirms each phase
+./scripts/repair-waydroid.sh --yes       # non-interactive repairs
+```
+
+After repairing, the script re-scans and reports any remaining issues (exit `1` if some remain). Paths can be overridden via environment (`WAYDROID_DATA_DIR`, `WAYDROID_IMAGES_DIR`, `DROPIN_DIR`, `WAYDROID_NET_SCRIPT`, …) which the test harnesses use.
+
 ## Review before running
 
 Run these commands from this directory. Review the script before giving it `sudo` access:
@@ -97,7 +131,8 @@ bash scripts/install-waydroid.sh
 # Non-interactive: auto-confirm everything
 ./scripts/install-waydroid.sh --yes
 
-# Follow-ups run separately (menu Core Setup or directly):
+# Follow-ups run separately (menu Install & Repair or directly):
+./scripts/repair-waydroid.sh --dry-run       # detect broken states + print repair plan
 ./scripts/fix-waydroid-net.sh --dry-run     # preview network/kernel repairs
 ./scripts/install-gapps-image.sh --check-only
 ./scripts/install-gapps-image.sh           # recommended: launch UI, finish setup inside
@@ -122,7 +157,7 @@ Do **not** run the script as root or with `sudo ./scripts/install-waydroid.sh`; 
 
 ## Uninstalling Waydroid
 
-`scripts/uninstall-waydroid.sh` (also in the Core Setup menu) first reports everything it finds — package, `waydroid-container.service`, running session/processes, systemd drop-ins, `/var/lib/waydroid`, `waydroid-extra` dirs, per-user data/cache, module configs, APT repo files, desktop shortcuts, the `waydroid0` bridge, and any `waydroid-net.sh.bak` (restored before purge so removal is clean). The toolkit repository itself is never deleted.
+`scripts/uninstall-waydroid.sh` (also in the Install & Repair menu) first reports everything it finds — package, `waydroid-container.service`, running session/processes, systemd drop-ins, `/var/lib/waydroid`, `waydroid-extra` dirs, per-user data/cache, module configs, APT repo files, desktop shortcuts, the `waydroid0` bridge, and any `waydroid-net.sh.bak` (restored before purge so removal is clean). The toolkit repository itself is never deleted.
 
 ```bash
 bash -n scripts/uninstall-waydroid.sh
@@ -239,4 +274,5 @@ It checks install/service/session state with animated status lines, extracts `an
 - **Missing binder:** `sudo modprobe binder_linux`; if Secure Boot blocks it, check `mokutil --sb-state`, use your distro's signed kernel modules, or enroll a MOK.
 - **Network/iptables failures (`waydroid-net.sh start`):** `waydroid-net.sh` prefers `iptables-legacy`, which fails with “can't initialize iptables table `filter': Table does not exist” until the legacy modules are loaded. Run `./scripts/fix-waydroid-net.sh` (it loads/persists modules in `/etc/modules-load.d/waydroid.conf` with confirmation), ensure `dnsmasq` is installed, and free `192.168.240.1:53/67` from conflicting DNS services (for example disable the systemd-resolved stub listener, or move AdGuardHome off port 53). If `iptables --version` reports `(legacy)` while `/usr/sbin/iptables-nft` exists, the fix script also offers to switch alternatives first: `sudo update-alternatives --set iptables /usr/sbin/iptables-nft && sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft`. If legacy tables still fail while `sudo nft list ruleset` succeeds, `fix-waydroid-net.sh` offers the `/etc/systemd/system/waydroid-container.service.d/nft.conf` drop-in (`Environment=LXC_USE_NFT=true`), reloads/restarts the service, and re-tests `waydroid-net.sh start` once before failing. If that drop-in already exists yet legacy still wins, the exact overriding lines from the packaged script (`grep -nE 'LXC_USE_NFT|iptables-legacy'`) are printed — stock builds hardcode `LXC_USE_NFT="false"` and prefer the `iptables-legacy` binary, so a package upgrade may be required. Inspect with `journalctl -u waydroid-container.service -n 50 --no-pager` and retry `sudo /usr/lib/waydroid/data/scripts/waydroid-net.sh stop` followed by `sudo /usr/lib/waydroid/data/scripts/waydroid-net.sh start`. Note the default `iptables` may already be `(nf_tables)` while `waydroid-net.sh` invokes `iptables-legacy` directly — the Verification Failed box shows that exact line untruncated. `--skip-net-check` is an explicit opt-in to skip the network probe (network then stays unverified in the summary); it is never applied automatically.
 - **Service issues:** `systemctl status waydroid-container.service` and `journalctl -u waydroid-container.service -n 50`.
+- **Corrupt images / broken states** (binary won't run, half-configured dpkg, truncated `system.img`, stale drop-ins): run `./scripts/repair-waydroid.sh --dry-run` to see the exact detected problems and planned fixes, then `./scripts/repair-waydroid.sh` to apply them. Corrupt images are quarantined to `/var/lib/waydroid/images/.quarantine-<timestamp>/` before re-download — never silently reused.
 - **Switching an existing VANILLA install to GAPPS:** run `./scripts/install-gapps-image.sh --download` and accept the switch prompt (or `--yes`), or `./scripts/install-gapps-image.sh --download --force-reinit --yes`. It stops `waydroid-container.service` first and warns that app data may be reset.
