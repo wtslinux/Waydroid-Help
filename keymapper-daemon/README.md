@@ -38,7 +38,7 @@ Newline-delimited JSON, one object per line, 2 MiB max per line.
 | `reload`, `set_active` | `package` | |
 | `enable` | `on` | keymap on/off |
 | `overlay` | `visible`, `mode` (`edit`/`run`) | |
-| `macro_list`, `macro_start`, `macro_stop` | `id` | |
+| `macro_list`, `macro_start`, `macro_stop` | `macro` (macro id; the request's numeric `id` is the correlation id) | |
 | `macro_record_start`, `macro_record_stop` | `name` | recorded macro is saved into the active profile |
 | `panic`, `shutdown` | | |
 

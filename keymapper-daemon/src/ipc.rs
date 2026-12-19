@@ -167,7 +167,7 @@ fn handle(ctx: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
             let prof = store::load(p, &pkg).map_err(|e| e.to_string())?;
             Ok(json!(prof.macros.iter().map(|m| json!({"id":m.id,"name":m.name,"steps":m.steps.len(),"loop_count":m.loop_count,"mode":m.mode})).collect::<Vec<_>>()))
         }
-        "macro_start" => { let id = s(req, "id")?.to_string(); engine_call(ctx, |r| Cmd::MacroStart(id, r)) }
+        "macro_start" => { let id = s(req, "macro").or_else(|_| s(req, "id"))?.to_string(); engine_call(ctx, |r| Cmd::MacroStart(id, r)) }
         "macro_stop" => cmd_(ctx, Cmd::MacroStop),
         "macro_record_start" => { let n = s(req, "name")?.to_string(); engine_call(ctx, |r| Cmd::RecordStart(n, r)) }
         "macro_record_stop" => engine_call(ctx, Cmd::RecordStop),
