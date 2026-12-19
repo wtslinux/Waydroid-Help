@@ -906,7 +906,8 @@ internet_diagnose_guest() {
     fi
     out="$(guest_sh 'getprop net.dns1; getprop net.dns2; settings get global private_dns_mode; settings get global captive_portal_mode' || true)"
     diag_line PASS "Guest DNS props" "$(tr '\n' ' ' <<<"$out")(dns1 dns2 private_dns captive_portal)"
-    if guest_sh 'dumpsys connectivity' | grep -q 'VALIDATED'; then
+    out="$(guest_sh 'dumpsys connectivity' || true)"   # capture first: grep -q on a large pipe SIGPIPEs the producer under pipefail
+    if grep -q 'VALIDATED' <<<"$out"; then
         GUEST_VALIDATED=1
         diag_line PASS "Android validation" "network VALIDATED (Google Play connectivity check passes)"
     else

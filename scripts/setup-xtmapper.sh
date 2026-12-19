@@ -172,7 +172,7 @@ cmd_diagnose() {
 }
 
 cmd_install() {
-    local url="" apk="" sum="" size="" cert="" pkg="" reply="" label="nightly (native Waydroid capture)"
+    local url="" entries="" manifest="" apk="" sum="" size="" cert="" pkg="" reply="" label="nightly (native Waydroid capture)"
     [[ "$CHANNEL" == stable ]] && label="stable (legacy Cage setup, no native capture)"
     have curl || { log_fail "curl is required."; return 1; }
     have unzip || { log_fail "unzip is required."; return 1; }
@@ -196,10 +196,13 @@ cmd_install() {
     apk="${WORK_DIR}/xtmapper.apk"
     log_info "Downloading into ${WORK_DIR} (removed afterwards)..."
     if ! curl -fSL --max-time 600 -o "$apk" "$url"; then log_fail "Download failed."; cleanup_work; return 1; fi
-    if ! unzip -tq "$apk" >/dev/null 2>&1 || ! unzip -Z1 "$apk" | grep -qx 'AndroidManifest.xml'; then
+    # Capture listings first: `grep -q` closing the pipe early makes unzip fail under pipefail (SIGPIPE).
+    entries="$(unzip -Z1 "$apk" 2>/dev/null || true)"
+    if ! unzip -tq "$apk" >/dev/null 2>&1 || ! grep -qx 'AndroidManifest.xml' <<<"$entries"; then
         log_fail "The download is not a valid APK."; cleanup_work; return 1
     fi
-    if ! unzip -p "$apk" AndroidManifest.xml | tr -d "\000" | LC_ALL=C grep -aq "xtr.keymapper"; then
+    manifest="$(unzip -p "$apk" AndroidManifest.xml 2>/dev/null | tr -d '\000' || true)"
+    if ! LC_ALL=C grep -aq "xtr.keymapper" <<<"$manifest"; then
         log_fail "The manifest does not mention the expected package (xtr.keymapper); refusing to install."; cleanup_work; return 1
     fi
     sum="$(sha256sum "$apk" | cut -d' ' -f1)"
