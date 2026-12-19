@@ -847,7 +847,7 @@ diagnose_mouse() {
                     mouse_finding "nopointer"
                 fi
             fi
-            cap="$(gsh 'dumpsys input' | grep -i 'PointerCapture' | head -n 3 | tr -s ' ' | tr '\n' ';')"
+            cap="$(gsh 'dumpsys input' | grep -i 'PointerCapture' | head -n 3 | tr -s ' ' | tr '\n' ';' || true)"
             if grep -Eqi 'true|enabled|requested' <<<"$cap"; then
                 diag_line WARN "Pointer capture" "an app requested relative-mouse capture (${cap}); Waydroid delivers an absolute pointer, so camera rotation by mouse look cannot work there: use touch-drag mapping or a mapper"
                 mouse_finding "capture"
