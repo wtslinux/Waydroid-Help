@@ -255,7 +255,7 @@ declare -A CAT_ITEMS=()
 CAT_ITEMS["Install & Repair"]=$'Install & Repair Waydroid|install-repair|action\nRepair Waydroid|scripts/repair-waydroid.sh|tool\nFix Network/Kernel|scripts/fix-waydroid-net.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
 CAT_ITEMS["Google & Apps"]=$'Install Google Play (GApps) Image|scripts/install-gapps-image.sh|tool\nGoogle Android ID / Registration|scripts/register-gapps.sh|tool\nDebloat Waydroid Apps|scripts/debloat-waydroid.sh|tool'
 CAT_ITEMS["Image Tweaks"]=$'Install ARM Translation (libhoudini)|scripts/install-libhoudini.sh|tool\nRoot (Magisk via Overlay)|scripts/root-waydroid.sh|tool'
-CAT_ITEMS["Desktop & Tweaks"]=$'Keyboard & Clipboard (Input)|scripts/fix-waydroid-input.sh|tool\nWireless ADB & Permissions|scripts/setup-wireless-adb.sh|tool\nMulti-Window Mode (Floating Apps)|scripts/waydroid-multiwindow.sh|tool\nClean Desktop Shortcuts|scripts/clean-desktop-shortcuts.sh|tool'
+CAT_ITEMS["Desktop & Tweaks"]=$'Keyboard & Clipboard (Input)|scripts/fix-waydroid-input.sh|tool\nWireless ADB & Permissions|scripts/setup-wireless-adb.sh|tool\nMulti-Window Mode (Floating Apps)|scripts/waydroid-multiwindow.sh|tool\nClean Desktop Shortcuts|scripts/clean-desktop-shortcuts.sh|tool\nKeymapper & Macros (Rust + Overlay)|scripts/setup-keymapper-rust.sh|tool'
 CAT_ITEMS["System & Repo"]=$'Re-run System Detection|redetect|action\nCheck Script Health|health|action'
 
 VIEW_MODE="cat"        # cat | all | cats
@@ -1351,7 +1351,7 @@ forward_args_for() {
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
             ;;
-        scripts/clean-desktop-shortcuts.sh)
+        scripts/clean-desktop-shortcuts.sh|scripts/setup-keymapper-rust.sh)
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--diagnose"
             ;;

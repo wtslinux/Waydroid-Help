@@ -12,3 +12,13 @@
 *.gz
 *.simg
 *.sparse
+
+# Keymapper: build output and signing material never live in the tree. The APK ships via GitHub Releases only.
+*.aab
+*.jks
+*.keystore
+keymapper-daemon/target/
+android-overlay/build/
+android-overlay/app/build/
+android-overlay/.gradle/
+android-overlay/local.properties

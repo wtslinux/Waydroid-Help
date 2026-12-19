@@ -15,8 +15,8 @@
 #   * Floating windows behave best on GNOME/Wayland when Waydroid's session is
 #     already running before you launch apps; they are per-app windows, so the
 #     "Waydroid" full-UI window is no longer the main surface.
-#   * Multi-window mode can change full-screen behaviour of games (Free Fire
-#     etc.: no immersive mode, window sizing/scaling), move keyboard focus
+#   * Multi-window mode can change full-screen behaviour of games
+#     (no immersive mode, window sizing/scaling), move keyboard focus
 #     between windows (key-mapping tools only apply to the focused window) and
 #     make clipboard sync depend on which window is focused.
 #
@@ -135,7 +135,7 @@ compositor_name() {
 
 print_notes() {
     log_info "  GNOME/Wayland: floating windows work best when the Waydroid session is already running before apps are launched."
-    log_warn "Multi-window mode can affect: full-screen games (Free Fire etc. lose immersive/full-screen behaviour and may rescale),"
+    log_warn "Multi-window mode can affect: full-screen games (they lose immersive/full-screen behaviour and may rescale),"
     log_warn "  key-mapping tools and keyboard focus (focus follows the active window, so mappings can stop applying when you switch windows) and clipboard sync (follows the focused window)."
     log_info "  Switch back any time: ./scripts/${SCRIPT_NAME} --disable   or   --restore"
 }

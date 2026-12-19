@@ -613,7 +613,7 @@ cmd_magisk_run() {
 
     printf '\n  WARNING (read before continuing):\n'
     printf '   - A bad overlay can leave the container unable to start (a boot loop). An automatic rollback and --restore exist.\n'
-    printf '   - Root is detectable: games with anti-cheat (Free Fire and similar) and banking apps can refuse to run or ban the account.\n'
+    printf '   - Root is detectable: games with anti-cheat and banking apps can refuse to run or ban the account.\n'
     printf '   - Archive source: %s\n     (official releases: %s; the SHA256 shown later must match the release page)\n' "$src" "$MAGISK_RELEASES_PAGE"
     printf '   - Only the overlay (%s/system/etc/init/) is changed. %s is never touched.\n\n' "$OVERLAY_DIR" "$IMAGES_DIR"
 

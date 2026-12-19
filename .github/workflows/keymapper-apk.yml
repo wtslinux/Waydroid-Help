@@ -1,0 +1,63 @@
+name: keymapper-apk
+
+# Builds the Android overlay on a GitHub runner and attaches the APK ONLY to the GitHub Release of the tag.
+# Nothing is committed back to the repository and the APK is never uploaded as a workflow artifact.
+on:
+  push:
+    tags: ['keymapper-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach the APK to
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Resolve tag
+        run: echo "TAG=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_ENV"
+      - name: Prepare signing key (secret, or a throw-away key)
+        env:
+          KS_B64: ${{ secrets.KEYMAPPER_KEYSTORE_B64 }}
+          KS_PASS_SECRET: ${{ secrets.KEYMAPPER_KS_PASS }}
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/keymapper.jks"
+          if [ -n "${KS_B64:-}" ] && [ -n "${KS_PASS_SECRET:-}" ]; then
+            printf '%s' "$KS_B64" | base64 -d > "$KS"
+            PASS="$KS_PASS_SECRET"
+          else
+            echo "::warning::No signing secrets set; using a throw-away key (updates will need an uninstall)."
+            PASS="$(openssl rand -hex 16)"
+            keytool -genkeypair -keystore "$KS" -storepass "$PASS" -keypass "$PASS" -alias keymapper \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=waydroid-keymapper"
+          fi
+          echo "::add-mask::$PASS"
+          { echo "KEYMAPPER_KEYSTORE=$KS"; echo "KEYMAPPER_KS_PASS=$PASS"; echo "KEYMAPPER_KEY_ALIAS=${{ secrets.KEYMAPPER_KEY_ALIAS || 'keymapper' }}"; } >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: android-overlay
+        env:
+          KEYMAPPER_BUILD_DIR: ${{ runner.temp }}/kb
+          KEYMAPPER_VERSION_NAME: ${{ env.TAG }}
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Attach to the GitHub Release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK="$(find "$RUNNER_TEMP/kb" -name '*-release.apk' | head -n1)"
+          test -f "$APK"
+          cp "$APK" "$RUNNER_TEMP/waydroid-keymapper-overlay.apk"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Keymapper overlay $TAG" --notes "Android overlay APK for the Waydroid keymapper."
+          gh release upload "$TAG" "$RUNNER_TEMP/waydroid-keymapper-overlay.apk" --clobber
+          sha256sum "$RUNNER_TEMP/waydroid-keymapper-overlay.apk"

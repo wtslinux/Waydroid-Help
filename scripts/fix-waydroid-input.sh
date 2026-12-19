@@ -304,7 +304,7 @@ diagnose_pointer() {
 }
 
 print_game_notes() {
-    log_warn "Games (Free Fire and other FPS/battle-royale titles):"
+    log_warn "Games (FPS/battle-royale titles in particular):"
     log_info "  - Waydroid has no built-in game key-mapping and no FPS/BR mouse-look (pointer-lock) capture; the mouse arrives as a"
     log_info "    pointer or fake touch. Aim/look control needs an external mapper, a gamepad, or on-screen touch controls."
     log_info "  - Do not toggle IME settings (--disable-ime / --restore / the menu) while a match is running: it can change window"
