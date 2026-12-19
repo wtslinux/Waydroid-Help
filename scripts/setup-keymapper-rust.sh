@@ -11,7 +11,7 @@
 # This script never touches waydroid-net.sh, LXC_USE_NFT or /var/lib/waydroid/images/.
 #
 # Usage: ./scripts/setup-keymapper-rust.sh [--diagnose] [--build] [--check] [--run] [--permissions]
-#        [--attach] [--detach] [--pair] [--build-apk] [--release-apk TAG] [--restore] [--dry-run] [--yes] [--no-anim]
+#        [--attach] [--detach] [--pair] [--build-apk] [--release-apk TAG] [--install-apk [TAG]] [--restore] [--dry-run] [--yes] [--no-anim]
 #
 
 set -Eeuo pipefail
@@ -75,7 +75,10 @@ Options:
   --detach            Detach it again
   --pair              Send host address + token to the overlay app (adb-only broadcast)
   --build-apk         Build the overlay APK into ${APK_DIR} (needs JDK 17, Android SDK, gradle)
-  --release-apk TAG   Build, then attach the APK to GitHub Release TAG with 'gh release upload' (asks first)
+  --release-apk TAG   Publish the APK to GitHub Release TAG (asks first): built locally when gradle + Android SDK exist,
+                      otherwise by triggering the keymapper-apk CI workflow, which builds it and attaches it itself
+  --install-apk [TAG] Download the overlay APK from a GitHub Release (default: newest keymapper-v*) into a temp dir under /tmp,
+                      verify it, install it with adb, delete the download. No local build needed
   --restore           Undo --permissions and --attach
   --dry-run           Show what would happen; change nothing
   --yes, -y           Auto-confirm prompts (never auto-publishes a release)
@@ -327,18 +330,65 @@ cmd_build_apk() {
     SUMMARY_NOTE="APK built (local only)"
 }
 
+cmd_install_apk() {
+    local tag="${1:-}" repo="" tmp="" apk="" serial="192.168.240.112:5555" pkg="dev.waydroidtoolkit.keymapper"
+    have gh || { log_fail "gh (GitHub CLI) is not installed."; return 1; }
+    have adb || { log_fail "adb is not installed."; return 1; }
+    gh auth status >/dev/null 2>&1 || { log_fail "gh is not logged in (gh auth login)."; return 1; }
+    repo="$(cd "$TOOLKIT_ROOT" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
+    repo="${repo:-wtslinux/Waydroid-Help}"
+    if [[ -z "$tag" ]]; then
+        tag="$(gh release list -R "$repo" --limit 30 --json tagName -q '.[].tagName' 2>/dev/null | grep -E '^keymapper-v' | head -n1 || true)"
+    fi
+    [[ "$tag" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || { log_fail "No keymapper release found in ${repo}. Publish one first (--release-apk TAG)."; return 1; }
+    printf '  Installs the overlay APK from %s release %s into Waydroid (%s).\n' "$repo" "$tag" "$serial"
+    if (( DRY_RUN )); then
+        printf '  [DRY-RUN] gh release download %s -p *.apk -> temp dir under /tmp ; unzip -t ; adb -s %s install -r ; rm temp dir\n' "$tag" "$serial"
+        return 0
+    fi
+    confirm "Download and install it now?" || return 2
+    adb connect "$serial" >/dev/null 2>&1 || true
+    timeout 6 adb -s "$serial" get-state >/dev/null 2>&1 || { log_fail "Waydroid is not reachable over adb at ${serial} (run setup-wireless-adb.sh --enable)."; return 1; }
+    tmp="$(mktemp -d /tmp/waydroid-keymapper-apk.XXXXXX)"
+    if ! gh release download "$tag" -R "$repo" -p '*.apk' -D "$tmp" --clobber; then
+        rm -rf -- "$tmp"; log_fail "Download failed."; return 1
+    fi
+    apk="$(find "$tmp" -maxdepth 1 -name '*.apk' | head -n1 || true)"
+    if [[ -z "$apk" ]] || ! unzip -tq "$apk" >/dev/null 2>&1 || ! unzip -Z1 "$apk" | grep -qx 'AndroidManifest.xml'; then
+        rm -rf -- "$tmp"; log_fail "The downloaded file is not a valid APK."; return 1
+    fi
+    log_info "sha256 $(sha256sum "$apk" | cut -d' ' -f1)"
+    if ! adb -s "$serial" install -r "$apk"; then rm -rf -- "$tmp"; log_fail "adb install failed."; return 1; fi
+    rm -rf -- "$tmp"
+    log_ok "Installed ${pkg} (download removed)."
+    if confirm "Allow 'display over other apps' for it now (needed for the overlay)?"; then
+        adb -s "$serial" shell appops set "$pkg" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 && log_ok "Overlay permission granted." || log_warn "Could not grant it; open the app and use its grant button."
+    fi
+    printf '  Next: start the daemon (--run), then --pair, then open the app in Waydroid.\n'
+    SUMMARY_NOTE="APK ${tag} installed"
+}
+
 cmd_release_apk() {
     local tag="$1" apk="" repo=""
     [[ "$tag" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || { log_fail "Invalid tag '${tag}'."; return 1; }
     have gh || { log_fail "gh (GitHub CLI) is not installed."; return 1; }
     if (( DRY_RUN )); then
-        printf '  [DRY-RUN] build APK, then: gh release view/create %s ; gh release upload %s %s --clobber\n' "$tag" "$tag" "${APK_DIR}/${APK_NAME}"
+        printf '  [DRY-RUN] without local gradle: gh workflow run keymapper-apk.yml -f tag=%s ; with it: build, then gh release upload %s %s --clobber\n' "$tag" "$tag" "${APK_DIR}/${APK_NAME}"
         printf '  [DRY-RUN] the APK is a Release asset only; nothing is committed.\n'
         return 0
     fi
     gh auth status >/dev/null 2>&1 || { log_fail "gh is not logged in (gh auth login)."; return 1; }
     repo="$(cd "$TOOLKIT_ROOT" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
     [[ -n "$repo" ]] || { log_fail "Cannot determine the GitHub repository from this checkout."; return 1; }
+    if ! have gradle || ! have java || [[ -z "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ]]; then
+        printf '\n  No local gradle/Android SDK: the keymapper-apk CI workflow will build the APK and attach it to release %s of %s itself.\n' "$tag" "$repo"
+        if (( ASSUME_YES )); then log_warn "--yes does not publish releases; run interactively to confirm."; return 2; fi
+        confirm "Trigger the CI build and publish release ${tag}?" || return 2
+        if ! ( cd "$TOOLKIT_ROOT" && gh workflow run keymapper-apk.yml -R "$repo" -f tag="$tag" ); then log_fail "Could not start the workflow."; return 1; fi
+        log_ok "Workflow started. Watch it: gh run list -R ${repo} --workflow keymapper-apk.yml -L 1  (then --install-apk ${tag})"
+        SUMMARY_NOTE="CI build started for ${tag}"
+        return 0
+    fi
     build_apk || return 1
     apk="${APK_DIR}/${APK_NAME}"
     printf '\n  This PUBLISHES %s to a release of %s (tag %s). Anyone can download it.\n' "$APK_NAME" "$repo" "$tag"
@@ -384,9 +434,10 @@ run_menu() {
   [5] Fix /dev/uinput permissions     [6] Attach virtual touchscreen
   [7] Pair overlay app                [8] Build overlay APK (local)
   [9] Publish APK to a GitHub Release [10] Restore (undo 5/6)
+  [11] Install APK from the latest GitHub Release
   [0] Done
 EOF
-        read -r -p "  Select an option [0-10]: " pick || return 0
+        read -r -p "  Select an option [0-11]: " pick || return 0
         pick="$(sanitize_input "$pick")"
         rc=0; SUMMARY_NOTE=""
         case "$pick" in
@@ -402,8 +453,9 @@ EOF
                tag="$(sanitize_input "$tag")"
                if [[ -z "$tag" ]]; then rc=2; else cmd_release_apk "$tag" || rc=$?; fi ;;
             10) cmd_restore || rc=$? ;;
+            11) cmd_install_apk || rc=$? ;;
             0|q|Q) return 0 ;;
-            *) printf "  Invalid selection '%s'. Enter a number from 0 to 10.\n" "$pick"; continue ;;
+            *) printf "  Invalid selection '%s'. Enter a number from 0 to 11.\n" "$pick"; continue ;;
         esac
         (( rc == 0 || rc == 2 )) || log_warn "That action did not complete."
         press_enter_to_continue
@@ -441,6 +493,8 @@ main() {
             --build-apk) ACTION=build-apk ;;
             --release-apk) (( $# >= 2 )) || { printf 'Option --release-apk requires a tag.\n' >&2; exit 2; }
                            ACTION=release-apk; RELEASE_TAG="$2"; shift ;;
+            --install-apk) ACTION=install-apk
+                           if (( $# >= 2 )) && [[ "$2" != --* ]]; then RELEASE_TAG="$2"; shift; fi ;;
             --restore) ACTION=restore ;;
             --dry-run|--check-only) DRY_RUN=1 ;;
             --yes|-y|--non-interactive) ASSUME_YES=1 ;;
@@ -482,6 +536,7 @@ main() {
         pair)        cmd_pair || rc=$? ;;
         build-apk)   cmd_build_apk || rc=$? ;;
         release-apk) cmd_release_apk "$RELEASE_TAG" || rc=$? ;;
+        install-apk) cmd_install_apk "$RELEASE_TAG" || rc=$? ;;
         restore)     cmd_restore || rc=$? ;;
         menu)        run_menu ;;
     esac
