@@ -408,10 +408,20 @@ M=/debug_ramdisk/magisk
     echo "== stage $1 at $(date) uid=$(id -u)"
     if [ "$1" = post-fs-data ]; then
         ls -la /debug_ramdisk /debug_ramdisk/.magisk 2>&1
-        $M -V 2>&1
     fi
     case "$1" in
-        post-fs-data)  $M --post-fs-data ;;
+        post-fs-data)
+            # Run in the background with a 25s watchdog so a stuck daemon can never freeze Android's init.
+            $M --post-fs-data &
+            pid=$!; n=0
+            while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 25 ]; do sleep 1; n=$((n+1)); done
+            echo "post-fs-data waited ${n}s"
+            # Magisk's magic mount copies directory attributes from SELinux xattrs; there are none on this image, so the
+            # cloned /system/bin ends up mode 000 and every non-root service fails with "cannot execv ... Permission denied".
+            chmod 0755 /debug_ramdisk/.magisk/worker /debug_ramdisk/.magisk/worker/system /debug_ramdisk/.magisk/worker/system/bin
+            chmod 0755 /system/bin
+            echo "after fix: $(ls -ld /system/bin)"
+            grep -E ' /system(/bin)? ' /proc/mounts ;;
         service)       $M --service ;;
         boot-complete) $M --boot-complete
                        if [ ! -e /data/data/com.topjohnwu.magisk ] && [ -f /system/etc/init/magisk/magisk.apk ]; then
@@ -450,7 +460,12 @@ on post-fs-data
     copy /system/etc/init/magisk/config /debug_ramdisk/.magisk/config
     mkdir /data/adb 0700
     # Never block Android's init on Magisk: every step runs in the background through stage.sh, which logs to a file.
-    exec_background -- /system/bin/sh /system/etc/init/magisk/stage.sh post-fs-data
+    copy /system/etc/init/magisk/stub.apk /debug_ramdisk/stub.apk
+    chmod 0644 /debug_ramdisk/stub.apk
+    exec -- /system/bin/sh /system/etc/init/magisk/stage.sh post-fs-data
+    chmod 0755 /debug_ramdisk/.magisk/worker
+    chmod 0755 /debug_ramdisk/.magisk/worker/system
+    chmod 0755 /debug_ramdisk/.magisk/worker/system/bin
 
 on zygote-start
     exec_background -- /system/bin/sh /system/etc/init/magisk/stage.sh service
@@ -494,7 +509,7 @@ check_archive() {
         [[ "$(head -c 4 -- "${out}/${e##*/}" | od -An -c | tr -d ' ')" == '177ELF' ]] || { printf '%s is not an ELF file.\n' "${e##*/}"; return 1; }
     done
     local opt=""
-    for opt in lib/x86_64/libmagiskpolicy.so lib/x86/libmagisk32.so assets/util_functions.sh assets/boot_patch.sh; do
+    for opt in lib/x86_64/libmagiskpolicy.so lib/x86/libmagisk32.so assets/util_functions.sh assets/boot_patch.sh assets/stub.apk; do
         grep -qxF -- "$opt" <<<"$entries" && { unzip -qq -o -j -d "$out" -- "$f" "$opt" 2>/dev/null || true; }
     done
     return 0
@@ -535,6 +550,7 @@ install_overlay_files() {
         sudo ln -sf -- magiskinit "${d}/magiskpolicy" || return 1
     fi
     [[ -f "${x}/../magisk.apk" ]] && { sudo install -m 0644 -- "${x}/../magisk.apk" "${d}/magisk.apk" || return 1; }
+    [[ -f "${x}/stub.apk" ]] && { sudo install -m 0644 -- "${x}/stub.apk" "${d}/stub.apk" || return 1; }
     [[ -f "${x}/util_functions.sh" ]] && { sudo install -m 0644 -- "${x}/util_functions.sh" "${d}/util_functions.sh" || return 1; }
     [[ -f "${x}/boot_patch.sh" ]] && { sudo install -m 0644 -- "${x}/boot_patch.sh" "${d}/boot_patch.sh" || return 1; }
     tmprc="${x}/config"
