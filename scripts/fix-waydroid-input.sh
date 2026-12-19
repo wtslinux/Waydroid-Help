@@ -96,7 +96,7 @@ Options:
   --evdev-on     Opt-in: expose the host keyboard as /dev/input/event* inside Waydroid so raw-evdev key mappers
                  (K2er ...) can see keys. Temporary: undone by --evdev-off or a container restart
   --evdev-off    Remove the bridged keyboard nodes again
-  --mouse-fix    Fix dropped mouse clicks/drags in touch-only apps: release a toolkit keymapper grab, add the Play Store
+  --mouse-fix    Fix dropped mouse clicks/drags in touch-only apps: add the Play Store
                  (and --mouse-app PKG) to persist.waydroid.fake_touch, optionally turn multi_windows off. Backed up, undone
                  by --restore; props apply after a session restart. --diagnose already reports mouse findings + an adb probe
   --mouse-app PKG  Extra package to treat the mouse as touch for (with --mouse-fix)
@@ -731,8 +731,7 @@ MOUSE_FIX=0
 MOUSE_APP=""
 PLAY_STORE_PKG="com.android.vending"
 ADB_SERIAL="${WAYDROID_ADB_SERIAL:-192.168.240.112:5555}"
-KEYMAPPER_BIN="${WAYDROID_TOOLKIT_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/waydroid-toolkit}/keymapper-rust/bin/waydroid-keymapper"
-CONFLICT_DAEMONS=(waydroid-keymapper input-remapper-service input-remapper-reader-service kmonad keyd xremap antimicrox evsieve interception)
+CONFLICT_DAEMONS=(input-remapper-service input-remapper-reader-service kmonad keyd xremap antimicrox evsieve interception)
 MOUSE_FINDINGS=()
 
 mouse_finding() { MOUSE_FINDINGS+=("$1"); }
@@ -754,12 +753,6 @@ host_pointer_devices() {
         /^N: Name=/ { name=$0; sub(/^N: Name="/, "", name); sub(/"$/, "", name) }
         /^H: Handlers=/ { if ($0 ~ /mouse[0-9]+/) { for (i=1;i<=NF;i++) if ($i ~ /^event[0-9]+$/) { print $i "\t" name; break } } }
     ' "$PROC_INPUT_DEVICES" 2>/dev/null || true
-}
-
-keymapper_grab_active() {
-    # 0 = the toolkit keymapper daemon is running with its keymap (exclusive grab) enabled
-    [[ -x "$KEYMAPPER_BIN" ]] || return 1
-    timeout 4 "$KEYMAPPER_BIN" ctl status 2>/dev/null | grep -Eq '"enabled":[[:space:]]*true'
 }
 
 mouse_adb_probe() {
@@ -806,10 +799,6 @@ diagnose_mouse() {
         mouse_finding "daemon"
     else
         diag_line PASS "Input daemons" "no known remapper/grab daemon running"
-    fi
-    if keymapper_grab_active; then
-        diag_line FAIL "Toolkit keymapper" "keymap is ON: it holds an exclusive grab on keyboard+mouse (F12 or --mouse-fix releases it)"
-        mouse_finding "grab"
     fi
     if [[ -s "$EVDEV_STATE" ]]; then
         diag_line WARN "evdev bridge" "host nodes bridged into Waydroid: $(tr '\n' ' ' <"$EVDEV_STATE")(--evdev-off removes them; a stale bridge can duplicate or steal input)"
@@ -864,17 +853,8 @@ diagnose_mouse() {
     if (( ${#MOUSE_FINDINGS[@]} == 0 )); then log_ok "  No mouse problem detected by these checks."; fi
 }
 
-release_toolkit_grab() {
-    keymapper_grab_active || return 0
-    if (( DRY_RUN )); then printf '  [DRY-RUN] %s ctl panic (releases the exclusive grab and every touch)\n' "$KEYMAPPER_BIN"; return 0; fi
-    if confirm "The toolkit keymapper holds an exclusive grab on your mouse. Switch it off now?"; then
-        timeout 4 "$KEYMAPPER_BIN" ctl panic >/dev/null 2>&1 && log_ok "Keymap switched off; the mouse is released." || log_warn "Could not reach the daemon; press F12 or stop it."
-    fi
-}
-
 run_mouse_fix() {
     local ft="" mw="" new="" want="" item="" prev_ft="" ft_now=""
-    release_toolkit_grab
     refresh_session_state
     if (( ! SESSION_RUNNING )) && (( ! DRY_RUN )); then
         ensure_session || return 1
@@ -950,7 +930,7 @@ print_plan() {
     log_info "  2. sudo waydroid shell -- settings put secure show_ime_with_hard_keyboard 0, then read the value back"
     log_info "  3. --disable-ime: sudo waydroid shell -- ime disable <id> for every enabled soft IME except default_input_method"
     log_info "  4. --restore re-applies the backed-up value (or deletes the key if it was unset) and runs ime enable for IMEs disabled here."
-    log_info "  --mouse-fix: backup fake_touch/multi_windows to ${BACKUP_ROOT}/mouse.env, add ${PLAY_STORE_PKG}${MOUSE_APP:+,${MOUSE_APP}} to persist.waydroid.fake_touch, optionally multi_windows=false, release a toolkit keymapper grab. --restore reverts."
+    log_info "  --mouse-fix: backup fake_touch/multi_windows to ${BACKUP_ROOT}/mouse.env, add ${PLAY_STORE_PKG}${MOUSE_APP:+,${MOUSE_APP}} to persist.waydroid.fake_touch, optionally multi_windows=false. --restore reverts."
     log_info "  persist.waydroid.* props (other than the --mouse-fix ones), default_input_method, waydroid-net.sh, LXC_USE_NFT and /var/lib/waydroid/images/ are not touched."
     log_info "  --paste: sudo waydroid shell -- input text '<host clipboard>' (ASCII only, max ${PASTE_MAX_CHARS} chars)."
 }
