@@ -24,8 +24,7 @@
             android:name=".OverlayService"
             android:exported="false" />
 
-        <!-- Pairing from the host: adb shell am broadcast -a dev.waydroidtoolkit.keymapper.PAIR --es host H --es token T.
-             Only holders of android.permission.DUMP (the adb shell / system) may send it, so other apps cannot re-point the overlay. -->
+        <!-- Pairing from the host: adb shell am broadcast with action dev.waydroidtoolkit.keymapper.PAIR and string extras host and token. Only holders of android.permission.DUMP (the adb shell / system) may send it, so other apps cannot re-point the overlay. -->
         <receiver
             android:name=".PairReceiver"
             android:exported="true"
