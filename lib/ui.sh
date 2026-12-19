@@ -790,6 +790,24 @@ confirm() {
     done
 }
 
+press_enter_to_continue() {
+    # Intentional pause so logs/output can be read before the next screen
+    # (summary, next page, or return to menu). Waits for Enter via a
+    # line-based read. Skipped only for explicit non-interactive runs
+    # (--yes / --non-interactive, which set ASSUME_YES) or non-TTY stdin
+    # (pipes/CI), so scripted use never blocks or consumes piped input.
+    local prompt="${1:-Press Enter to continue...}"
+    if (( ASSUME_YES )); then
+        return 0
+    fi
+    if [[ ! -t 0 ]]; then
+        return 0
+    fi
+    local _discard=""
+    read -r -p "  ${prompt} " _discard || true
+    return 0
+}
+
 wrap_text() {
     # Word-wrap plain text to $2 columns, printing one line per output line.
     local remaining="${1:-}" width="$2" line="" word=""

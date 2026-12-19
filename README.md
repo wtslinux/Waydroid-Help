@@ -175,6 +175,7 @@ Removal stops the session/service, restores the `.bak`, purges the package (+ au
 - **Pre-flight table:** aligned `Check / Status / Details` table with color-coded `PASS`, `WARN`, `FAIL` badges for Distro, Packages, Kernel, Binder/Ashmem, Network, GPU, Display Server, Disk, and Systemd.
 - **Summary boxes:** a branded header box (version, detected OS, display server, selected image type, mode), an installation summary with next steps (`waydroid status`, `waydroid prop get ...`, Play Store certification), and a check-only report.
 - **Fallback rules:**
+  - All menu/sub-menu selections are Enter-confirmed line input (`read -r`): type the number/letter and press Enter; nothing fires on a raw keypress. Invalid or empty input shows `Invalid selection: '<input>'. Please enter a valid option from the menu.`, waits for Enter, then re-displays the menu. Sub-scripts pause with “Press Enter to view summary...” before their summary screen; pauses are skipped only with `--yes`/`--non-interactive` (or non-TTY stdin).
   - stdout not a TTY (piped/redirected): colors, animations, spinners, cursor control, and carriage returns are disabled automatically.
   - `NO_COLOR` set: all ANSI colors are disabled.
   - `--no-anim` or `TERM=dumb`: static UI with no spinner/progress animation or cursor control.

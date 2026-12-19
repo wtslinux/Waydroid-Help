@@ -145,6 +145,14 @@ if (( UI_AVAILABLE == 0 )); then
         [[ -n "$line" ]] && printf '%s\n' "$line"
         return 0
     }
+    press_enter_to_continue() {
+        local prompt="${1:-Press Enter to continue...}"
+        if (( ASSUME_YES )); then return 0; fi
+        if [[ ! -t 0 ]]; then return 0; fi
+        local _discard=""
+        read -r -p "  ${prompt} " _discard || true
+        return 0
+    }
     on_interrupt() {
         trap - INT TERM
         exit 130
@@ -175,6 +183,7 @@ fi
 CHECK_ONLY=0
 JSON_MODE=0
 QUIET=0
+ASSUME_YES=0
 NO_CLIPBOARD=0
 PROVIDED_ID=""
 
@@ -207,6 +216,8 @@ Options:
   --id=<id>        Same as --id
   --json           Print only JSON to stdout (TUI/logs go to stderr)
   --quiet, -q      Print only the ID and registration URL lines (no box/TUI)
+  --yes, -y, --non-interactive
+                   Skip the Enter pause before the summary/highlight box
   --no-anim        Disable animations, spinners, and cursor control (static UI)
   --no-clipboard   Do not try wl-copy/xclip/xsel
   -h, --help       Show this help and exit
@@ -620,6 +631,7 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             --check-only) CHECK_ONLY=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --json)       JSON_MODE=1 ;;
             --quiet|-q)   QUIET=1 ;;
             --no-anim)    NO_ANIM=1 ;;
@@ -698,6 +710,7 @@ main() {
     if (( CHECK_ONLY )); then
         ui_step "Summarizing checks"
         if (( ! JSON_MODE && ! QUIET )); then
+            press_enter_to_continue "Press Enter to view summary..."
             printf '\n'
             box_top "Check-only Summary" "v${SCRIPT_VERSION}"
             if (( INSTALLED )) && [[ "$IMAGE_TYPE" == "GAPPS" ]]; then
@@ -772,6 +785,7 @@ main() {
     elif (( QUIET )); then
         print_plain_lines
     else
+        press_enter_to_continue "Press Enter to view summary..."
         print_highlight_box
     fi
     return 0

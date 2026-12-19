@@ -701,6 +701,7 @@ load_and_persist_modules() {
 
 print_fix_summary() {
     # $1 = ok|dry-run|restored|failed
+    press_enter_to_continue "Press Enter to view summary..."
     printf '\n'
     box_top "Fix Summary" "v${SCRIPT_VERSION}"
     case "$1" in
@@ -736,7 +737,8 @@ Options:
   --dry-run       Report diagnosis and planned repairs; change nothing
   --restore       Restore waydroid-net.sh from .bak and remove the NFT drop-in
   --verify-only   Diagnose + probe + bridge/NAT verification; make no repairs
-  --yes, -y       Auto-confirm repair prompts
+  --yes, -y, --non-interactive
+                  Auto-confirm repair prompts; skip Enter pauses
   --no-anim       Disable animations/spinners/cursor control (static UI)
   -h, --help      Show this help and exit
 
@@ -750,7 +752,7 @@ main() {
             --dry-run)     DRY_RUN=1 ;;
             --restore)     RESTORE_MODE=1 ;;
             --verify-only) VERIFY_ONLY=1 ;;
-            --yes|-y)      ASSUME_YES=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --no-anim)     NO_ANIM=1 ;;
             -h|--help)     usage; exit 0 ;;
             --)            shift; break ;;

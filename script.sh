@@ -13,6 +13,12 @@
 #   [N]/[P]  next / previous page (when there is more than one page)
 #   [0]      exit (or back, from the category list)
 #
+# All selections are Enter-confirmed line input (type the number/letter,
+# then press Enter; nothing fires on a raw keypress). Invalid/empty input
+# shows "Invalid selection: '<input>'. Please enter a valid option from
+# the menu.", waits for Enter, then re-displays the menu. Sub-script
+# output is followed by a "Press Enter..." pause before returning here.
+#
 # The "Install & Repair" category starts with a smart flow: it first runs a
 # quick state/health scan (installed? broken/partial? corrupt image?
 # service/network/drop-in issues?). Not installed -> fresh Install. Healthy
@@ -162,6 +168,14 @@ if (( UI_AVAILABLE == 0 )); then
             done
         fi
     }
+    press_enter_to_continue() {
+        local prompt="${1:-Press Enter to continue...}"
+        if (( ASSUME_YES )); then return 0; fi
+        if [[ ! -t 0 ]]; then return 0; fi
+        local _discard=""
+        read -r -p "  ${prompt} " _discard || true
+        return 0
+    }
 fi
 
 # ---------------------------------------------------------------------------
@@ -230,7 +244,8 @@ Categorized, paginated TUI menu for the waydroid-toolkit scripts.
 
 Options:
   --no-anim       Disable animations/cursor control (forwarded to tools)
-  --yes, -y       Auto-confirm prompts (forwarded where supported)
+  --yes, -y, --non-interactive
+                  Auto-confirm prompts; skip Enter pauses (forwarded where supported)
   --check-only    Forward check-only mode to tools that support it
   -h, --help      Show this help and exit
 
@@ -790,16 +805,17 @@ render_menu() {
 }
 
 pause_return() {
-    if is_tty_input; then
-        printf '\n  Press Enter to return to menu...'
-        # shellcheck disable=SC2034
-        local _discard=""
-        IFS= read -rsn1 _discard || true
-        printf '\n'
-    elif [[ -t 0 ]]; then
-        read -r -p "  Press Enter to return to menu... " || true
-    fi
-    return 0
+    press_enter_to_continue "Press Enter to return to menu..."
+}
+
+invalid_selection() {
+    # $1 = the (normalized) input that was rejected ("" for an empty line).
+    # Shows the standard error, waits for Enter, then the caller re-displays
+    # the menu/prompt so the user can try again.
+    local input="${1:-}"
+    FRAME_HEADER_STALE=1
+    log_warn "Invalid selection: '${input}'. Please enter a valid option from the menu."
+    press_enter_to_continue "Press Enter to return to the menu..."
 }
 
 # ---------------------------------------------------------------------------
@@ -1150,24 +1166,28 @@ action_install_repair() {
         esac
         log_info "--yes specified; proceeding with the recommended choice [${choice}]."
     else
-        wp_print_choices
-        # TTY full-screen menu reads single keys; line mode reads a line.
-        # (Mixing a line read here would swallow type-ahead keys meant for
-        # the pause/menu reads that follow.)
-        if is_tty_input; then
-            printf '  Select: '
-            local key_raw=""
-            IFS= read -rsn1 key_raw || key_raw=""
-            printf '\n'
-            choice="$(printf '%s' "$key_raw" | tr '[:upper:]' '[:lower:]')"
-        else
-            local line=""
+        # Enter-confirmed line input with a validation loop: invalid/empty
+        # input shows the standard error, waits for Enter, then re-displays
+        # the choices. EOF cancels.
+        local line=""
+        while true; do
+            wp_print_choices
             if ! read -r -p "  Select: " line; then
-                line="0"
+                choice="0"
+                break
             fi
             line="$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')"
-            choice="${line:0:1}"
-        fi
+            case "$WP_STATE:$line" in
+                not-installed:0|not-installed:1|healthy:0|healthy:1|healthy:2|issues:0|issues:1|issues:2|issues:3)
+                    choice="$line"
+                    break
+                    ;;
+                *)
+                    log_warn "Invalid selection: '${line}'. Please enter a valid option from the menu."
+                    press_enter_to_continue "Press Enter to return to the menu..."
+                    ;;
+            esac
+        done
     fi
 
     case "$WP_STATE" in
@@ -1225,6 +1245,7 @@ forward_args_for() {
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
             ;;
         scripts/play-register.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
             ;;
         scripts/uninstall-waydroid.sh)
@@ -1393,9 +1414,7 @@ handle_key() {
                 VIEW_MODE="cat"
                 ;;
             *)
-                FRAME_HEADER_STALE=1
-                log_warn "Unknown key '${key}'. Use 1-4, A, or 0."
-                pause_return
+                invalid_selection "$key"
                 ;;
         esac
         return 0
@@ -1432,71 +1451,51 @@ handle_key() {
             if (( idx < ${#CURRENT_ITEMS[@]} )); then
                 run_selected "$idx"
             else
-                FRAME_HEADER_STALE=1
-                log_warn "No item [${key}] on this page."
-                pause_return
+                invalid_selection "$key"
             fi
             ;;
         "")
             ;;
         *)
-            FRAME_HEADER_STALE=1
-            log_warn "Unknown key '${key}'. Use 1-9, C, A, N/P, or 0."
-            pause_return
+            invalid_selection "$key"
             ;;
     esac
     return 0
 }
 
-menu_loop_tty() {
-    local key=""
+menu_loop() {
+    # Enter-confirmed line input for BOTH the full-screen TTY menu and the
+    # piped/line menu: nothing executes on a raw keypress. Invalid or empty
+    # input goes through invalid_selection() (error + Enter pause), then the
+    # menu is re-displayed. EOF exits.
+    local line="" key="" prompt="  Select: "
+    if ! is_tty_input; then
+        prompt="  Select [0-9/C/A/N/P/0]: "
+    fi
     while true; do
         if [[ "$VIEW_MODE" == "cats" ]]; then
             render_categories
         else
             render_menu
         fi
-        printf '  Select: '
-        IFS= read -rsn1 key || return 0
-        key="${key,,}"
-        if [[ -z "$key" ]]; then
+        if ! read -r -p "$prompt" line; then
+            printf '\n'
+            return 0
+        fi
+        line="$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')"
+        if [[ -z "$line" || ${#line} -gt 1 ]]; then
+            invalid_selection "$line"
             continue
         fi
+        key="$line"
         if ! handle_key "$key"; then
             return 0
         fi
     done
 }
 
-menu_loop_line() {
-    local line="" key=""
-    while true; do
-        if [[ "$VIEW_MODE" == "cats" ]]; then
-            render_categories
-        else
-            render_menu
-        fi
-        if ! read -r -p "  Select [0-9/C/A/N/P/0]: " line; then
-            printf '\n'
-            return 0
-        fi
-        # Accept a lone 1-9 / 10 line, or a single letter key token.
-        line="$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')"
-        if [[ -z "$line" ]]; then
-            continue
-        fi
-        if [[ "$line" =~ ^[0-9]{2}$ ]]; then
-            # Two-digit input (e.g. 10) is not a visible item (9 per page, 0=exit).
-            log_warn "Items are numbered 1-9 per page; use N/P to page. Use 0 to exit/back."
-            pause_return
-            continue
-        fi
-        key="${line:0:1}"
-        if ! handle_key "$key"; then
-            return 0
-        fi
-    done
-}
+menu_loop_tty() { menu_loop; }
+menu_loop_line() { menu_loop; }
 
 # ---------------------------------------------------------------------------
 # Main
@@ -1506,7 +1505,7 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             --no-anim)    NO_ANIM=1 ;;
-            --yes|-y)     ASSUME_YES=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --check-only) CHECK_ONLY=1 ;;
             -h|--help)    usage; exit 0 ;;
             --)           shift; break ;;

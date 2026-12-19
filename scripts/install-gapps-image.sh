@@ -83,7 +83,8 @@ Options:
   --system TYPE   Image to provision: GAPPS (default) or VANILLA
   --force-reinit  Force 'waydroid init -s <TYPE> -f' (stops service; may reset data)
   --check-only    Report install/image/service/session state; change nothing
-  --yes, -y       Auto-confirm download/switch prompts
+  --yes, -y, --non-interactive
+                  Auto-confirm download/switch prompts; skip Enter pauses
   --no-anim       Disable animations/spinners/cursor control (static UI)
   -h, --help      Show this help and exit
 
@@ -318,6 +319,7 @@ print_cert_guidance() {
 
 print_summary() {
     # $1 = ok|already|check-only|failed
+    press_enter_to_continue "Press Enter to view summary..."
     printf '\n'
     box_top "Google Image Summary" "v${SCRIPT_VERSION}"
     case "$1" in
@@ -423,11 +425,7 @@ launch_flow() {
         log_info "If prompted for the image type, choose ${SYSTEM_TYPE} (for Google Play Store choose GAPPS)."
         log_info "Alternatively close the UI and re-run this script with --download."
     fi
-    if [[ -t 0 ]] && (( ! ASSUME_YES )); then
-        printf '  Press Enter when setup is done (a session started by this script will then be stopped)...'
-        local _line=""
-        IFS= read -r _line || _line=""
-    fi
+    press_enter_to_continue "Press Enter when setup is done (a session started by this script will then be stopped)..."
     CURRENT_IMAGE_TYPE="$(parse_image_type)"
     if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
         if ! run_with_spinner "Querying Google Services Framework android_id" query_android_id; then
@@ -450,7 +448,7 @@ main() {
             --download)     DOWNLOAD_MODE=1 ;;
             --force-reinit) FORCE_REINIT=1 ;;
             --check-only)   CHECK_ONLY=1 ;;
-            --yes|-y)       ASSUME_YES=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --no-anim)      NO_ANIM=1 ;;
             --system)
                 if (( $# < 2 )); then

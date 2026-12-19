@@ -77,6 +77,7 @@ FORCE_REINIT=0
 
 CHECK_ONLY=0
 ASSUME_YES=0
+USER_ASSUME_YES=0    # as passed on the command line (wizard gate sets ASSUME_YES later)
 SKIP_INIT=0
 SKIP_NET_CHECK=0
 NO_ANIM=0
@@ -209,7 +210,8 @@ Safely install Waydroid on Debian/Ubuntu, Arch/Manjaro, or Fedora Workstation.
 
 Options:
   --check-only    Run compatibility checks and print the plan; make no changes
-  --yes, -y       Answer yes to all confirmation prompts (non-interactive)
+  --yes, -y, --non-interactive
+                  Answer yes to all confirmation prompts (non-interactive)
   --no-anim       Disable animations, spinners, and cursor control (static UI)
   --system TYPE   Legacy compat (ignored): image provisioning now lives in
                   scripts/install-gapps-image.sh
@@ -1755,23 +1757,59 @@ wizard_quit() {
     exit 0
 }
 
+wizard_press_enter() {
+    # Pause before a summary/next screen (Enter-confirmed). Unlike the
+    # shared helper this keys off USER_ASSUME_YES (the flag as passed),
+    # because wizard_confirm_setup() sets ASSUME_YES=1 after the Screen 2
+    # gate even in interactive runs. Skipped for --yes/non-interactive and
+    # non-TTY stdin.
+    local prompt="${1:-Press Enter to continue...}"
+    if (( USER_ASSUME_YES )); then
+        return 0
+    fi
+    if [[ ! -t 0 ]]; then
+        return 0
+    fi
+    local _discard=""
+    read -r -p "  ${prompt} " _discard || true
+    return 0
+}
+
+wizard_read_line() {
+    # Echo one Enter-confirmed line (trimmed, lowercased). Returns 1 on EOF.
+    local line=""
+    if ! read -r -p "  $1" line; then
+        return 1
+    fi
+    printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]'
+}
+
+wizard_invalid() {
+    # $1 = rejected input. Standard error + Enter pause, then caller loops.
+    log_warn "Invalid selection: '${1:-}'. Please enter a valid option from the menu."
+    wizard_press_enter "Press Enter to return to the menu..."
+}
+
 wizard_pause() {
     # Pauses between wizard pages. Skipped for --yes/--check-only/non-TTY stdin.
-    # $1 = prompt text; Enter continues, Q quits (handled here).
-    local prompt="$1" key=""
+    # Enter continues, Q quits; anything else is rejected and re-prompted.
+    local prompt="$1" input=""
     if (( ASSUME_YES || CHECK_ONLY )); then
         return 0
     fi
     if [[ ! -t 0 ]]; then
         return 0
     fi
-    printf '\n  %s' "$prompt"
-    IFS= read -rsn1 key || return 0
-    printf '\n'
-    if [[ "${key,,}" == "q" ]]; then
-        wizard_quit
-    fi
-    return 0
+    while true; do
+        if ! input="$(wizard_read_line "${prompt}: ")"; then
+            return 0
+        fi
+        case "$input" in
+            "") return 0 ;;
+            q) wizard_quit ;;
+            *) wizard_invalid "$input" ;;
+        esac
+    done
 }
 
 wizard_confirm_setup() {
@@ -1785,44 +1823,61 @@ wizard_confirm_setup() {
     if [[ ! -t 0 ]]; then
         return 0
     fi
-    local key=""
-    printf '\n  [Enter] Confirm & continue  |  [Q] Quit: '
-    IFS= read -rsn1 key || return 0
-    printf '\n'
-    if [[ "${key,,}" == "q" ]]; then
-        wizard_quit
-    fi
-    ASSUME_YES=1
-    log_ok "Setup confirmed; privileged phases will run (each is already covered by this approval)."
-    return 0
+    local input=""
+    while true; do
+        if ! input="$(wizard_read_line "[Enter] Confirm & continue  |  [Q] Quit: ")"; then
+            return 0
+        fi
+        case "$input" in
+            "")
+                ASSUME_YES=1
+                log_ok "Setup confirmed; privileged phases will run (each is already covered by this approval)."
+                return 0
+                ;;
+            q) wizard_quit ;;
+            *) wizard_invalid "$input" ;;
+        esac
+    done
 }
 
 wizard_completion_prompt() {
     # Screen 4 footer prompt (after the summary, on the normal screen).
     if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
         log_info "GAPPS image already present: certify with scripts/play-register.sh."
-        if [[ -t 0 ]] && (( ! ASSUME_YES )); then
-            local key=""
-            printf '  [P] Run scripts/play-register.sh  |  [Enter/Q] Finish: '
-            IFS= read -rsn1 key || return 0
-            printf '\n'
-            if [[ "${key,,}" == "p" ]]; then
-                local pr="${TOOLKIT_ROOT}/scripts/play-register.sh"
-                if [[ -f "$pr" ]]; then
-                    local -a fwd=()
-                    (( NO_ANIM )) && fwd+=("--no-anim")
-                    log_step "Launching: scripts/play-register.sh"
-                    local rc=0
-                    bash "$pr" "${fwd[@]}" || rc=$?
-                    if (( rc == 0 )); then
-                        log_ok "Play registration helper finished."
-                    else
-                        log_warn "Play registration helper exited with code ${rc}."
-                    fi
-                else
-                    log_warn "scripts/play-register.sh not found at ${pr}."
+        if [[ -t 0 ]] && (( ! USER_ASSUME_YES )); then
+            local input=""
+            while true; do
+                if ! input="$(wizard_read_line "[P] Run scripts/play-register.sh  |  [Enter/Q] Finish: ")"; then
+                    return 0
                 fi
-            fi
+                case "$input" in
+                    ""|q)
+                        return 0
+                        ;;
+                    p)
+                        local pr="${TOOLKIT_ROOT}/scripts/play-register.sh"
+                        if [[ -f "$pr" ]]; then
+                            local -a fwd=()
+                            (( NO_ANIM )) && fwd+=("--no-anim")
+                            log_step "Launching: scripts/play-register.sh"
+                            local rc=0
+                            bash "$pr" "${fwd[@]}" || rc=$?
+                            if (( rc == 0 )); then
+                                log_ok "Play registration helper finished."
+                            else
+                                log_warn "Play registration helper exited with code ${rc}."
+                            fi
+                        else
+                            log_warn "scripts/play-register.sh not found at ${pr}."
+                        fi
+                        wizard_press_enter "Press Enter to finish..."
+                        return 0
+                        ;;
+                    *)
+                        wizard_invalid "$input"
+                        ;;
+                esac
+            done
         fi
     else
         log_info "Next: ./scripts/install-gapps-image.sh (GAPPS default), then ./scripts/fix-waydroid-net.sh if networking fails."
@@ -1840,7 +1895,7 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             --check-only) CHECK_ONLY=1 ;;
-            --yes|-y)     ASSUME_YES=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --skip-init)  SKIP_INIT=1 ;;
             --skip-net-check) SKIP_NET_CHECK=1 ;;
             --no-anim)    NO_ANIM=1 ;;
@@ -1875,6 +1930,7 @@ main() {
         usage >&2
         exit 2
     fi
+    USER_ASSUME_YES="$ASSUME_YES"
 
     case "$SYSTEM_TYPE" in
         ""|GAPPS|VANILLA) ;;
@@ -1948,6 +2004,7 @@ main() {
         step_begin "Reviewing core install plan"
         print_plan
 
+        wizard_press_enter "Press Enter to view summary..."
         step_begin "Preparing check-only report"
         print_check_only_summary
         if (( FAILURES > 0 )); then
@@ -1984,6 +2041,7 @@ main() {
     fi
 
     if (( FAILURES > 0 )); then
+        wizard_press_enter "Press Enter to view summary..."
         wizard_leave
         print_blocked_summary
         exit 1
@@ -2010,6 +2068,9 @@ main() {
     phase_service
     step_begin "Verifying core installation"
     phase_verify_core
+
+    # Let the execution output be read before switching to the summary.
+    wizard_press_enter "Press Enter to view summary..."
 
     # ---- Wizard Screen 4: completion summary (normal screen) --------------
     wizard_leave

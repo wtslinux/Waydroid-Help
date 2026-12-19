@@ -73,7 +73,8 @@ directories, systemd drop-ins, module configs, APT repo files, network bridge.
 
 Options:
   --dry-run       Print everything that would be removed; change nothing
-  --yes, -y       Auto-confirm the destructive deletion prompt
+  --yes, -y, --non-interactive
+                  Auto-confirm the destructive deletion prompt; skip Enter pauses
   --no-anim       Disable animations/spinners/cursor control (static UI)
   -h, --help      Show this help and exit
 
@@ -518,6 +519,7 @@ verify_removal() {
 print_summary() {
     # $1 = ok|dry-run|clean|failed
     local mode="$1"
+    press_enter_to_continue "Press Enter to view summary..."
     printf '\n'
     box_top "Uninstall Summary" "v${SCRIPT_VERSION}"
     case "$mode" in
@@ -555,7 +557,7 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             --dry-run)     DRY_RUN=1 ;;
-            --yes|-y)      ASSUME_YES=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --no-anim)     NO_ANIM=1 ;;
             -h|--help)     usage; exit 0 ;;
             --)            shift; break ;;

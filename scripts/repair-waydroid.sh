@@ -105,7 +105,8 @@ clean backup, missing bridge/kernel issues (delegated).
 Options:
   --dry-run       Detect and print the targeted repair plan; change nothing
   --check-only    Alias for --dry-run
-  --yes, -y       Auto-confirm repair prompts (incl. image quarantine/download)
+  --yes, -y, --non-interactive
+                  Auto-confirm repair prompts (incl. image quarantine/download); skip Enter pauses
   --no-anim       Disable animations/spinners/cursor control (static UI)
   -h, --help      Show this help and exit
 
@@ -768,6 +769,7 @@ apply_repairs() {
 
 print_repair_summary() {
     # $1 = ok|dry-run|healthy|failed
+    press_enter_to_continue "Press Enter to view summary..."
     printf '\n'
     box_top "Repair Summary" "v${SCRIPT_VERSION}"
     case "$1" in
@@ -797,7 +799,7 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             --dry-run|--check-only) DRY_RUN=1 ;;
-            --yes|-y)      ASSUME_YES=1 ;;
+            --yes|-y|--non-interactive) ASSUME_YES=1 ;;
             --no-anim)     NO_ANIM=1 ;;
             -h|--help)     usage; exit 0 ;;
             --)            shift; break ;;
