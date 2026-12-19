@@ -325,14 +325,36 @@ wait_boot_completed() {
 }
 
 verify_su() {
-    local out="" i=0
+    local out="" i=0 o2=""
     while (( i < 6 )); do
         out="$(gsh 'su -c id 2>&1')"
         [[ "$out" == *"uid=0("* ]] && return 0
+        o2="$(gsh '/debug_ramdisk/su -c id 2>&1')"
+        if [[ "$o2" == *"uid=0("* ]]; then
+            SU_NOTE="su works at /debug_ramdisk/su but is not on PATH (check /system/xbin and /system/bin)"
+            return 0
+        fi
         sleep "${SU_VERIFY_SLEEP:-5}"; i=$(( i + 1 ))
     done
-    SU_OUTPUT="$out"
+    SU_OUTPUT="${out:-$o2}"
     return 1
+}
+
+# Evidence is gathered BEFORE any rollback, because the restart wipes logcat and the tmpfs.
+collect_failure_logs() {
+    local f="${STATE_DIR}/failure-$(date +%Y%m%d-%H%M%S).log"
+    {
+        printf '== mounts\n';   gsh 'grep -E "debug_ramdisk|sbin|magisk" /proc/mounts'
+        printf '== tmpfs dir\n'; gsh 'ls -la /debug_ramdisk /debug_ramdisk/.magisk 2>&1'
+        printf '== processes\n'; gsh 'ps -A 2>/dev/null | grep -i magisk'
+        printf '== init.svc / boot\n'; gsh 'getprop | grep -E "init.svc.(zygote|logd)|sys.boot_completed|ro.boot.selinux"'
+        printf '== overlay files seen by android\n'; gsh 'ls -la /system/etc/init/magisk 2>&1; ls /system/etc/init/magisk.rc 2>&1'
+        printf '== logcat (magisk)\n'; gsh 'logcat -d 2>/dev/null | grep -i -E "magisk|su:" | tail -60'
+        printf '== dmesg (init)\n'; gsh 'dmesg 2>/dev/null | grep -i -E "init: .*(magisk|debug_ramdisk|exec)" | tail -40'
+        printf '== su attempt\n'; gsh 'su -c id 2>&1; /debug_ramdisk/su -c id 2>&1'
+    } >"$f" 2>&1 || true
+    chmod 600 "$f" 2>/dev/null || true
+    printf '  Diagnostics saved to %s (read it, or share it, before retrying).\n' "$f"
 }
 
 # ---------------------------------------------------------------------------
@@ -375,34 +397,49 @@ cmd_root_shell() {
 # ---------------------------------------------------------------------------
 
 rc_content() {
+    # Mirrors what magiskinit does on a patched boot ramdisk, for official Magisk (26.x has no --setup-sbin and
+    # no --auto-selinux): tmpfs on /debug_ramdisk (this image has no /sbin), binaries + symlinks + .magisk dirs,
+    # then the stock post-fs-data / service / boot-complete / zygote-restart hooks. SELinux is disabled on Waydroid.
     cat <<'RCEOF'
 # Installed by waydroid-toolkit root-waydroid.sh (remove with: root-waydroid.sh --restore)
 on post-fs-data
     start logd
-    exec u:r:su:s0 root root -- /system/etc/init/magisk/magisk64 --auto-selinux --setup-sbin /system/etc/init/magisk
-    exec u:r:su:s0 root root -- /system/etc/init/magisk/magiskpolicy --live --magisk "allow * magisk_file lnk_file *"
-    mkdir /sbin/.magisk 700
-    mkdir /sbin/.magisk/mirror 700
-    mkdir /sbin/.magisk/block 700
-    copy /system/etc/init/magisk/config /sbin/.magisk/config
+    mount tmpfs tmpfs /debug_ramdisk mode=0755
+    copy /system/etc/init/magisk/magisk64 /debug_ramdisk/magisk64
+    copy /system/etc/init/magisk/magisk32 /debug_ramdisk/magisk32
+    chmod 0755 /debug_ramdisk/magisk64
+    chmod 0755 /debug_ramdisk/magisk32
+    symlink ./magisk64 /debug_ramdisk/magisk
+    symlink ./magisk64 /debug_ramdisk/su
+    symlink ./magisk64 /debug_ramdisk/resetprop
+    symlink ./magisk64 /debug_ramdisk/magiskpolicy
+    mkdir /debug_ramdisk/.magisk 0700
+    mkdir /debug_ramdisk/.magisk/mirror 0700
+    mkdir /debug_ramdisk/.magisk/block 0700
+    mkdir /debug_ramdisk/.magisk/modules 0755
+    mkdir /debug_ramdisk/.magisk/busybox 0755
+    copy /system/etc/init/magisk/busybox /debug_ramdisk/.magisk/busybox/busybox
+    chmod 0755 /debug_ramdisk/.magisk/busybox/busybox
+    copy /system/etc/init/magisk/config /debug_ramdisk/.magisk/config
+    mkdir /data/adb 0700
     rm /dev/.magisk_unblock
-    exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --post-fs-data
+    exec -- /debug_ramdisk/magisk --post-fs-data
     wait /dev/.magisk_unblock 40
     rm /dev/.magisk_unblock
 
 on zygote-start
-    exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --service
+    exec -- /debug_ramdisk/magisk --service
 
 on property:sys.boot_completed=1
     mkdir /data/adb/magisk 755
-    exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --boot-complete
+    exec -- /debug_ramdisk/magisk --boot-complete
     exec -- /system/bin/sh -c "if [ ! -e /data/data/com.topjohnwu.magisk ] && [ -f /system/etc/init/magisk/magisk.apk ]; then pm install /system/etc/init/magisk/magisk.apk; fi"
 
 on property:init.svc.zygote=restarting
-    exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --zygote-restart
+    exec -- /debug_ramdisk/magisk --zygote-restart
 
 on property:init.svc.zygote=stopped
-    exec u:r:su:s0 root root -- /sbin/magisk --auto-selinux --zygote-restart
+    exec -- /debug_ramdisk/magisk --zygote-restart
 RCEOF
 }
 
@@ -507,7 +544,7 @@ cmd_magisk() {
 
 cmd_magisk_run() {
     local workdir="" arch="" url="" file="" xdir="" rc=0 src=""
-    SU_OUTPUT=""
+    SU_OUTPUT=""; SU_NOTE=""
     compat_check
     if (( ${#COMPAT_BLOCKERS[@]} > 0 )); then
         local b=""
@@ -583,11 +620,13 @@ cmd_magisk_run() {
         return 1
     fi
     if verify_su; then
-        printf '  su works: %s\n' "$(gsh 'su -c id' | head -n 1 | cut -c1-80)"
-        printf '  Open the Magisk app (installed on first boot) to manage root grants.\n'
+        printf '  su works: %s\n' "$(gsh 'su -c id 2>&1 || /debug_ramdisk/su -c id 2>&1' | head -n 1 | cut -c1-80)"
+        [[ -n "${SU_NOTE:-}" ]] && printf '  NOTE: %s\n' "$SU_NOTE"
+        printf '  Open the Magisk app to manage root grants. If a different Magisk app is already installed (e.g. 30.x),\n  uninstall it first so the matching 26.4 app from this overlay is installed on the next boot.\n'
         SUMMARY_NOTE="Magisk overlay installed, su verified"
         return 0
     fi
+    collect_failure_logs
     rollback_install "su verification failed (${SU_OUTPUT:-no output})"
     return 1
 }
