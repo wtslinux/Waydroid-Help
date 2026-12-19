@@ -8,27 +8,21 @@
 #   * Arch Linux / Manjaro (pacman) - distro repositories
 #   * Fedora Workstation (dnf) - distro repositories
 #
-# Safety properties:
+# Safety properties / scope:
+#   * CORE INSTALLER ONLY: installs the Waydroid package + core dependencies
+#     and enables the container service. It deliberately does NOT load kernel
+#     or nft/iptables modules, patch waydroid-net.sh, or provision Google
+#     (GAPPS) images — those live in dedicated sibling scripts (see below).
 #   * --check-only performs local read-only pre-flight checks and prints a plan.
 #   * Interactive mode asks before every privileged phase (package changes,
-#     kernel module configuration, image download, service start).
-#   * Re-running is idempotent: existing packages, repo files, module config,
-#     images, and services are detected and skipped or left untouched.
-#   * Network failures are diagnosed, not masked: missing nf_tables/ip_tables/
-#     iptable_nat modules are loaded/persisted with confirmation, and a failed
-#     `waydroid-net.sh start` probe triggers journal capture plus one safe
-#     stop -> start reset before the install is allowed to fail.
-#   * The install is only marked complete after a launch-verification gate
-#     (service active + network probe passes + `waydroid show-full-ui` smoke
-#     session reaches RUNNING); GAPPS android_id is then queried for Play
-#     Protect certification (manual registration only, nothing auto-submitted).
-#   * No Google binaries or third-party blobs are bundled here. The default
-#     GAPPS image is fetched directly by Waydroid's official
-#     `waydroid init -s GAPPS` command; use `--system VANILLA` for no Google Apps.
-#   * If waydroid.cfg is already configured as VANILLA (or another image), the
-#     script warns that app data may be reset, prompts before switching (unless
-#     --force-reinit/--yes), stops waydroid-container.service first, and runs
-#     `waydroid init -s <type> -f`. ARM translation blobs are never installed.
+#     service start).
+#   * Re-running is idempotent: existing packages, repo files, and services
+#     are detected and skipped or left untouched.
+#   * Completion requires the package installed + service enabled/active.
+#     The summary then points to the separate follow-up scripts:
+#       - Networking/kernel trouble -> scripts/fix-waydroid-net.sh
+#       - Google image / GApps      -> scripts/install-gapps-image.sh
+#       - Play certification        -> scripts/play-register.sh
 #
 # UI:
 #   * Pure Bash + standard tput/ANSI escapes; no gum/dialog dependency.
@@ -36,8 +30,9 @@
 #     stdout is not a TTY (piped/redirected), when TERM=dumb, with NO_COLOR,
 #     or with --no-anim.
 #
-# Usage: ./scripts/install-waydroid.sh [--system GAPPS|VANILLA] [--force-reinit]
-#                                      [--check-only] [--yes] [--skip-init] [--no-anim]
+# Usage: ./scripts/install-waydroid.sh [--check-only] [--yes] [--no-anim]
+# (legacy --system/--force-reinit/--skip-init/--skip-net-check flags are still
+#  accepted for compatibility but only print a pointer to the new scripts)
 #
 # Shared TUI/spinner helpers live in ../lib/ui.sh (sourced via a path resolved
 # from this script's own location, so it works from any working directory).
@@ -59,7 +54,7 @@ fi
 source "$UI_LIB"
 
 SCRIPT_NAME="install-waydroid.sh"
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="3.0.0"
 
 WAYDROID_REPO_BASE="https://repo.waydro.id"
 WAYDROID_REPO_KEY_URL="${WAYDROID_REPO_BASE}/waydroid.gpg"
@@ -74,17 +69,11 @@ MODULES_LOAD_CONF="/etc/modules-load.d/waydroid.conf"
 SERVICE_NAME="waydroid-container.service"
 MIN_FREE_GB=8
 WAYDROID_NET_SCRIPT="/usr/lib/waydroid/data/scripts/waydroid-net.sh"
-NFT_DROPIN_PATH="/etc/systemd/system/waydroid-container.service.d/nft.conf"
 WAYDROID_BRIDGE="waydroid0"
 
-SYSTEM_TYPE="GAPPS"          # selected Waydroid image: GAPPS (default) or VANILLA
+SYSTEM_TYPE=""               # legacy --system value only; set when the flag is given
+SYSTEM_FLAG_GIVEN=0
 FORCE_REINIT=0
-GAPPS_CERT_URL="https://www.google.com/android/uncertified/"
-# Exact command printed for Play Protect certification (kept verbatim; sqlite3 query).
-PLAY_CERT_CMD="$(cat <<'EOF'
-waydroid shell -- sh -c "sqlite3 /data/data/*/*/gservices.db 'select * from main where name = \"android_id\";'"
-EOF
-)"
 
 CHECK_ONLY=0
 ASSUME_YES=0
@@ -136,13 +125,7 @@ SERVICE_READY=0
 
 # Network pre-flight / repair and launch-verification state.
 NETWORK_READY=0
-VERIFY_READY=0
-VERIFY_STARTED_SESSION=0
-VERIFY_PREEXISTING_SESSION=0
-SMOKE_PID=""
-SMOKE_LOG=""
-CERT_ANDROID_ID=""
-CERT_STATUS="not queried"    # ok | unavailable | deferred
+VERIFY_READY=0               # core verification (package + service) passed
 NET_MODULES_TO_LOAD=()
 NET_MODULES_UNAVAILABLE=()
 NET_MODULES_PERSIST=()
@@ -150,9 +133,6 @@ IPTABLES_BACKEND="unknown"
 IPTABLES_SCRIPT_BACKEND="unknown"
 DNSMASQ_BIN=""
 NET_PORT_CONFLICT=""
-NET_FAILURE_REASON=""
-NET_FAILURE_KIND=""
-NFT_DROPIN_TRIED=0
 
 # Pre-flight result rows (key -> status/detail) displayed in the summary table.
 declare -A RESULT_STATUS=()
@@ -228,41 +208,28 @@ ${C_BOLD}Usage:${C_RESET} ./scripts/${SCRIPT_NAME} [OPTIONS]
 Safely install Waydroid on Debian/Ubuntu, Arch/Manjaro, or Fedora Workstation.
 
 Options:
-  --system TYPE   Android image: GAPPS (default) or VANILLA
-  --force-reinit  Force re-initialization with -f (stops service; may reset app data)
   --check-only    Run compatibility checks and print the plan; make no changes
   --yes, -y       Answer yes to all confirmation prompts (non-interactive)
-  --skip-init     Skip downloading/initializing official Waydroid images
-  --skip-net-check
-                  Explicit opt-in only: skip the waydroid-net.sh network probe
-                  (manual network verification required; never automatic)
   --no-anim       Disable animations, spinners, and cursor control (static UI)
+  --system TYPE   Legacy compat (ignored): image provisioning now lives in
+                  scripts/install-gapps-image.sh
+  --force-reinit  Legacy compat (ignored): see install-gapps-image.sh
+  --skip-init     Legacy compat (no-op): this installer never provisions images
+  --skip-net-check
+                  Legacy compat (no-op): network fixes live in
+                  scripts/fix-waydroid-net.sh
   -h, --help      Show this help and exit
 
 Without --yes, the script asks for confirmation before:
   1. modifying system packages (and adding the official Waydroid APT repo)
-  2. loading binder kernel modules or writing /etc/modules-load.d/waydroid.conf
-  3. downloading/initializing official Waydroid images for the selected type (~1+ GB),
-     or replacing a different existing image (which may reset app data)
-  4. enabling/starting ${SERVICE_NAME}
-  5. loading nf_tables/ip_tables/iptable_nat kernel modules when waydroid-net needs them
-  6. probing the Waydroid network (waydroid-net.sh) and smoke-launching the
-     Waydroid UI to verify it actually starts (session is stopped afterwards);
-     the network probe is skipped ONLY with the explicit --skip-net-check opt-in
+  2. enabling/starting ${SERVICE_NAME}
 
-The installer is not marked complete until the container service is active, the
-network probe above succeeds, and a 'waydroid show-full-ui' smoke check reaches a
-RUNNING session (when a Wayland session is available). With GAPPS it also queries
-the Google Services Framework android_id for Play Protect certification; no
-browser submission is automated.
-
-Image selection:
-  GAPPS (default) includes Google Apps / Play Store. No Google binaries are bundled
-  in this repository; Waydroid's official 'waydroid init -s GAPPS' fetches the image.
-  Use '--system VANILLA' for the minimal image without Google Apps. If an existing
-  VANILLA installation is detected while GAPPS is selected, the script prompts before
-  replacing it (or use --force-reinit). ${SERVICE_NAME} is stopped before a
-  forced re-initialization, and existing Android app data may be reset when switching.
+This installer is CORE ONLY: package + container service. It does not load
+kernel/nft/iptables modules, patch waydroid-net.sh, or provision Google
+images. After it completes, follow the printed next steps:
+  * Networking/kernel trouble -> ./scripts/fix-waydroid-net.sh
+  * Google image / GApps      -> ./scripts/install-gapps-image.sh
+  * Play certification        -> ./scripts/play-register.sh
 
 Environment:
   NO_COLOR        Disable colors (animations still require a TTY).
@@ -1123,11 +1090,7 @@ detect_systemd_and_state() {
         state_svc="unknown"
     fi
     if (( INITIALIZED )); then
-        if [[ "$CURRENT_IMAGE_TYPE" == "$SYSTEM_TYPE" ]]; then
-            state_img="initialized (${CURRENT_IMAGE_TYPE})"
-        else
-            state_img="initialized (${CURRENT_IMAGE_TYPE}; selected ${SYSTEM_TYPE})"
-        fi
+        state_img="initialized (${CURRENT_IMAGE_TYPE})"
     elif (( CFG_EXISTS )); then
         state_img="config present (${CURRENT_IMAGE_TYPE}), incomplete"
     fi
@@ -1223,51 +1186,6 @@ iptables_needs_nft_switch() {
     return 1
 }
 
-run_nft_alternatives_switch() {
-    # Runs both alternatives switches whose nft entry is registered.
-    # Designed for run_with_spinner (output captured, printed on failure).
-    local failed=0
-    if [[ -x /usr/sbin/iptables-nft ]] \
-        && update-alternatives --display iptables 2>/dev/null | grep -Fq '/usr/sbin/iptables-nft'; then
-        sudo update-alternatives --set iptables /usr/sbin/iptables-nft || failed=1
-    else
-        printf 'iptables-nft alternatives entry not found; skipping iptables switch.\n'
-    fi
-    if [[ -x /usr/sbin/ip6tables-nft ]] \
-        && update-alternatives --display ip6tables 2>/dev/null | grep -Fq '/usr/sbin/ip6tables-nft'; then
-        sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft || failed=1
-    else
-        printf 'ip6tables-nft alternatives entry not found; skipping ip6tables switch.\n'
-    fi
-    return "$failed"
-}
-
-offer_nft_alternatives_switch() {
-    iptables_backend_probe
-    if ! iptables_needs_nft_switch; then
-        return 0
-    fi
-    log_warn "iptables defaults to (legacy) while /usr/sbin/iptables-nft is available; on modern kernels this makes waydroid-net.sh fail with 'Table does not exist'."
-    log_info "Switching the iptables/ip6tables alternatives to nft fixes the default backend (legacy kernel modules are still loaded during repair when needed)."
-    if ! command -v update-alternatives >/dev/null 2>&1; then
-        log_warn "update-alternatives not found; switch manually with: sudo update-alternatives --set iptables /usr/sbin/iptables-nft && sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft"
-        return 0
-    fi
-    if ! confirm "Switch iptables/ip6tables alternatives to nft now?"; then
-        log_warn "Keeping the legacy iptables backend selection; continuing with module loading."
-        return 0
-    fi
-    ensure_sudo
-    if ! run_with_spinner "Switching iptables alternatives to nft" run_nft_alternatives_switch; then
-        log_warn "Alternatives switch did not fully succeed; continuing (legacy modules will still be loaded)."
-        log_info "Manual fix: sudo update-alternatives --set iptables /usr/sbin/iptables-nft && sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft"
-        return 0
-    fi
-    iptables_backend_probe
-    log_ok "iptables backend after switch: ${IPTABLES_BACKEND} (waydroid-net.sh will use ${IPTABLES_SCRIPT_BACKEND})."
-    return 0
-}
-
 detect_network() {
     network_modules_plan
     iptables_backend_probe
@@ -1349,156 +1267,7 @@ detect_network() {
     set_result "Network" "$status" "$detail"
 }
 
-persist_kernel_modules() {
-    # Append any not-yet-configured modules to MODULES_LOAD_CONF (with a backup).
-    local -a missing=()
-    local mod=""
-    for mod in "$@"; do
-        if ! module_autoload_configured "$mod"; then
-            missing+=("$mod")
-        fi
-    done
-    if (( ${#missing[@]} == 0 )); then
-        log_ok "Kernel autoload already configured in ${MODULES_LOAD_CONF}."
-        return 0
-    fi
-    ensure_sudo
-    if [[ -f "$MODULES_LOAD_CONF" ]]; then
-        local backup="${MODULES_LOAD_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
-        if ! sudo cp -a "$MODULES_LOAD_CONF" "$backup"; then
-            log_fail "Failed to back up existing ${MODULES_LOAD_CONF}."
-            return 1
-        fi
-        log_warn "Existing ${MODULES_LOAD_CONF} backed up to ${backup}"
-    else
-        if ! printf '%s\n' "# Added by install-waydroid.sh - load Android kernel modules for Waydroid" \
-            | sudo tee "$MODULES_LOAD_CONF" >/dev/null; then
-            log_fail "Failed to create ${MODULES_LOAD_CONF}."
-            return 1
-        fi
-    fi
-    for mod in "${missing[@]}"; do
-        if ! printf '%s\n' "$mod" | sudo tee -a "$MODULES_LOAD_CONF" >/dev/null; then
-            log_fail "Failed to append ${mod} to ${MODULES_LOAD_CONF}."
-            return 1
-        fi
-    done
-    sudo chmod 0644 "$MODULES_LOAD_CONF" || true
-    log_ok "Persisted kernel autoload in ${MODULES_LOAD_CONF}: ${missing[*]}."
-    return 0
-}
-
-phase_network_repair() {
-    log_step "Repairing Waydroid network prerequisites"
-    iptables_backend_probe
-    log_info "iptables backend: ${IPTABLES_BACKEND} · waydroid-net.sh will use ${IPTABLES_SCRIPT_BACKEND}."
-    offer_nft_alternatives_switch
-
-    if ! command -v dnsmasq >/dev/null 2>&1; then
-        log_fail "dnsmasq is required by waydroid-net.sh for DHCP/DNS on ${WAYDROID_BRIDGE} but was not found."
-        case "${DISTRO_FAMILY:-}" in
-            debian) log_info "Remediation: sudo apt-get install -y dnsmasq-base   (or re-run after installing Waydroid/LXC)" ;;
-            arch)   log_info "Remediation: sudo pacman -S dnsmasq" ;;
-            fedora) log_info "Remediation: sudo dnf install -y dnsmasq" ;;
-            *)      log_info "Remediation: install dnsmasq with your package manager." ;;
-        esac
-        exit 1
-    fi
-    log_ok "dnsmasq found: $(command -v dnsmasq)"
-
-    network_modules_plan
-    if (( ${#NET_MODULES_UNAVAILABLE[@]} > 0 )); then
-        log_fail "Required kernel modules are unavailable: ${NET_MODULES_UNAVAILABLE[*]}."
-        log_info "Remediation: sudo modprobe <module> after installing a kernel with those modules (Debian/Ubuntu: linux-modules-extra-\$(uname -r); Fedora: kernel-modules-extra), then reboot and re-run."
-        exit 1
-    fi
-
-    if (( ${#NET_MODULES_TO_LOAD[@]} == 0 )) && (( ${#NET_MODULES_PERSIST[@]} == 0 )); then
-        log_ok "Network kernel modules are ready."
-        return 0
-    fi
-
-    if (( ${#NET_MODULES_TO_LOAD[@]} > 0 )); then
-        log_info "Will load now with modprobe: ${NET_MODULES_TO_LOAD[*]}"
-    fi
-    if (( ${#NET_MODULES_PERSIST[@]} > 0 )); then
-        log_info "Will persist at boot in ${MODULES_LOAD_CONF}: ${NET_MODULES_PERSIST[*]}"
-    fi
-
-    if ! confirm "Load Waydroid network kernel modules and persist autoload now?"; then
-        if (( ${#NET_MODULES_TO_LOAD[@]} > 0 )); then
-            log_fail "Network kernel modules are not loaded (${NET_MODULES_TO_LOAD[*]}); waydroid-net.sh will fail. Load them manually, for example: sudo modprobe ${NET_MODULES_TO_LOAD[0]}"
-            exit 1
-        fi
-        log_warn "Kernel autoload changes declined; modules may not load after reboot until configured in ${MODULES_LOAD_CONF}."
-        return 0
-    fi
-
-    ensure_sudo
-    local mod="" state=""
-    for mod in "${NET_MODULES_TO_LOAD[@]}"; do
-        ensure_sudo
-        if ! run_with_spinner "Loading kernel module: ${mod}" sudo modprobe "$mod"; then
-            log_fail "modprobe ${mod} failed. If Secure Boot is enabled, the module may be unsigned or blocked."
-            log_info "Inspect: mokutil --sb-state; sudo dmesg | tail -n 30"
-            log_info "Then retry: sudo modprobe ${mod}"
-            exit 1
-        fi
-        state="$(net_module_state "$mod")"
-        if [[ "$state" != "ready" ]]; then
-            log_fail "Module ${mod} is still not ready after modprobe (state: ${state})."
-            exit 1
-        fi
-    done
-
-    if (( ${#NET_MODULES_PERSIST[@]} > 0 )); then
-        if ! persist_kernel_modules "${NET_MODULES_PERSIST[@]}"; then
-            exit 1
-        fi
-    fi
-}
-
-capture_service_diagnostics() {
-    local out_file="$1"
-    : > "$out_file" || true
-    journalctl -u "$SERVICE_NAME" -n 50 --no-pager >>"$out_file" 2>&1 || true
-    if [[ -r /var/lib/waydroid/waydroid.log ]]; then
-        printf '\n--- tail -n 30 /var/lib/waydroid/waydroid.log ---\n' >>"$out_file"
-        tail -n 30 /var/lib/waydroid/waydroid.log >>"$out_file" 2>/dev/null || true
-    fi
-}
-
-waydroid_net_reset() {
-    sudo "$WAYDROID_NET_SCRIPT" stop >/dev/null 2>&1 || true
-    if ! ensure_tmp_dir; then
-        sudo "$WAYDROID_NET_SCRIPT" start
-        return $?
-    fi
-    local out="" rc=0
-    out="$(mktemp "${TMP_DIR}/net-reset.XXXXXX")" || { sudo "$WAYDROID_NET_SCRIPT" start; return $?; }
-    sudo "$WAYDROID_NET_SCRIPT" start >"$out" 2>&1 || rc=$?
-    cat "$out" 2>/dev/null || true
-    # Exit 0 is not success when the legacy-table error was printed.
-    if (( rc == 0 )) && grep -Eq "$LEGACY_TABLE_PATTERN" "$out" 2>/dev/null; then
-        detect_legacy_table_error "$out" || true
-        rc=1
-    fi
-    rm -f -- "$out" 2>/dev/null || true
-    return "$rc"
-}
-
 LEGACY_TABLE_PATTERN="iptables.*\\(legacy\\): can't initialize iptables table"
-
-detect_legacy_table_error() {
-    # Sets NET_FAILURE_REASON/KIND when a log contains the legacy-table error.
-    local file="$1" line=""
-    [[ -f "$file" ]] || return 1
-    line="$(grep -m1 -E "$LEGACY_TABLE_PATTERN" "$file" 2>/dev/null || true)"
-    [[ -n "$line" ]] || return 1
-    NET_FAILURE_REASON="${line%$'\r'}"
-    NET_FAILURE_KIND="legacy-table"
-    return 0
-}
 
 box_row_wrapped() {
     # Like box_row but wraps instead of truncating: long exact commands and
@@ -1515,460 +1284,9 @@ box_row_wrapped() {
     done < <(wrap_text "$text" "$inner")
 }
 
-nft_dropin_is_set() {
-    [[ -f "$NFT_DROPIN_PATH" ]] \
-        && grep -Eq '^[[:space:]]*Environment="?LXC_USE_NFT=true"?' "$NFT_DROPIN_PATH" 2>/dev/null
-}
-
-nft_ruleset_ok() {
-    command -v nft >/dev/null 2>&1 && sudo nft list ruleset >/dev/null 2>&1
-}
-
-write_nft_dropin() {
-    # Designed for run_with_spinner (output captured, printed on failure).
-    local dir=""
-    dir="$(dirname "$NFT_DROPIN_PATH")"
-    sudo install -d -m 0755 "$dir" || return 1
-    if [[ -f "$NFT_DROPIN_PATH" ]]; then
-        local backup="${NFT_DROPIN_PATH}.bak.$(date +%Y%m%d-%H%M%S)"
-        sudo cp -a "$NFT_DROPIN_PATH" "$backup" || return 1
-        printf 'Backed up existing drop-in to %s\n' "$backup"
-        if grep -Eq '^[[:space:]]*\[Service\]' "$NFT_DROPIN_PATH" 2>/dev/null; then
-            printf '%s\n' 'Environment=LXC_USE_NFT=true' | sudo tee -a "$NFT_DROPIN_PATH" >/dev/null || return 1
-        else
-            printf '%s\n' '[Service]' 'Environment=LXC_USE_NFT=true' | sudo tee -a "$NFT_DROPIN_PATH" >/dev/null || return 1
-        fi
-    else
-        printf '%s\n' '[Service]' 'Environment=LXC_USE_NFT=true' | sudo tee "$NFT_DROPIN_PATH" >/dev/null || return 1
-    fi
-    sudo chmod 0644 "$NFT_DROPIN_PATH" || true
-    return 0
-}
-
-restart_waydroid_container_service() {
-    sudo systemctl daemon-reload || return $?
-    sudo systemctl restart "$SERVICE_NAME"
-}
-
-print_packaged_net_script_lines() {
-    # Print the exact packaged-script lines that decide the iptables backend,
-    # so an override (e.g. a hardcoded LXC_USE_NFT="false") is undeniable.
-    log_info "Packaged script lines (grep -nE 'LXC_USE_NFT|iptables-legacy' ${WAYDROID_NET_SCRIPT}):"
-    local line=""
-    while IFS= read -r line; do
-        [[ -n "$line" ]] && log_info "  ${line}"
-    done < <(grep -nE 'LXC_USE_NFT|iptables-legacy' "$WAYDROID_NET_SCRIPT" 2>/dev/null || true)
-}
-
-offer_nft_dropin_retry() {
-    # Legacy-table failure + working nft: offer the LXC_USE_NFT=true systemd
-    # drop-in, restart the container service, and re-test waydroid-net.sh
-    # exactly once. Returns 0 only when the re-test truly passes (no legacy
-    # error in output); otherwise the caller keeps the failure path.
-    if (( NFT_DROPIN_TRIED )); then
-        return 1
-    fi
-    NFT_DROPIN_TRIED=1
-    if [[ "$NET_FAILURE_KIND" != "legacy-table" ]]; then
-        return 1
-    fi
-    ensure_sudo
-    if ! nft_ruleset_ok; then
-        log_info "'sudo nft list ruleset' did not succeed; the NFT drop-in retry is not applicable."
-        return 1
-    fi
-    local dropin_prompt=""
-    if nft_dropin_is_set; then
-        log_warn "Drop-in already sets LXC_USE_NFT=true (${NFT_DROPIN_PATH}), but waydroid-net.sh still used iptables-legacy:"
-        print_packaged_net_script_lines
-        log_info "The packaged script hardcodes LXC_USE_NFT=\"false\" and/or prefers the iptables-legacy binary, overriding the service Environment=. Restart + one re-test will confirm ground truth (a packaged-script upgrade may be required for the drop-in to take effect)."
-        dropin_prompt="Restart ${SERVICE_NAME} and re-test waydroid-net.sh once anyway?"
-    else
-        log_info "Detected: legacy iptables tables fail but nft works. ${NFT_DROPIN_PATH} does not set LXC_USE_NFT=true yet."
-        dropin_prompt="Create the LXC_USE_NFT=true drop-in, run systemctl daemon-reload && systemctl restart ${SERVICE_NAME}, and re-test waydroid-net.sh once?"
-    fi
-    if ! confirm "$dropin_prompt"; then
-        log_warn "NFT drop-in retry declined; network remains unverified."
-        return 1
-    fi
-    ensure_sudo
-    if ! nft_dropin_is_set; then
-        if ! run_with_spinner "Creating NFT service drop-in (LXC_USE_NFT=true)" write_nft_dropin; then
-            log_warn "Could not create ${NFT_DROPIN_PATH}; skipping the NFT retry."
-            log_info "Manual fix: sudo install -d ${NET_DROPIN_DIR:-$(dirname "$NFT_DROPIN_PATH")} && printf '[Service]\\nEnvironment=LXC_USE_NFT=true\\n' | sudo tee ${NFT_DROPIN_PATH}"
-            return 1
-        fi
-        log_ok "Wrote ${NFT_DROPIN_PATH} ([Service] Environment=LXC_USE_NFT=true)."
-    fi
-    if ! run_with_spinner "Reloading systemd and restarting ${SERVICE_NAME}" restart_waydroid_container_service; then
-        log_warn "Service restart failed; cannot rely on the drop-in yet."
-        log_info "Inspect: systemctl status ${SERVICE_NAME}; journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
-        return 1
-    fi
-    if ! service_is_active; then
-        log_warn "${SERVICE_NAME} is not active after restart; skipping the re-test."
-        return 1
-    fi
-    # Re-test exactly once (stop first so bridge state is clean).
-    ensure_tmp_dir || return 1
-    local retry_log="" rc=0 exact_cmd="sudo ${WAYDROID_NET_SCRIPT} start"
-    retry_log="$(mktemp "${TMP_DIR}/waydroid-net-retry.XXXXXX")" || return 1
-    sudo "$WAYDROID_NET_SCRIPT" stop >/dev/null 2>&1 || true
-    sudo "$WAYDROID_NET_SCRIPT" start >"$retry_log" 2>&1 || rc=$?
-    if (( rc == 0 )) && grep -Eq "$LEGACY_TABLE_PATTERN" "$retry_log" 2>/dev/null; then
-        detect_legacy_table_error "$retry_log" || true
-        rc=1
-    fi
-    if (( rc != 0 )); then
-        log_warn "Re-test after NFT drop-in still failed: ${exact_cmd}"
-        print_captured_log "$retry_log" 1
-        rm -f -- "$retry_log" 2>/dev/null || true
-        return 1
-    fi
-    rm -f -- "$retry_log" 2>/dev/null || true
-    NETWORK_READY=1
-    log_ok "Network recovered with LXC_USE_NFT=true drop-in (${exact_cmd})."
-    return 0
-}
-
-probe_waydroid_network() {
-    # Returns 0 when `waydroid-net.sh start` succeeds (directly or after a
-    # safe stop -> start reset). Prints diagnostics and returns 1 otherwise.
-    if [[ ! -x "$WAYDROID_NET_SCRIPT" ]]; then
-        log_fail "Waydroid network helper not found: ${WAYDROID_NET_SCRIPT}"
-        log_info "Remediation: reinstall the Waydroid package, then re-run this installer."
-        return 1
-    fi
-    ensure_tmp_dir || return 1
-    local probe_log="" diag_log=""
-    probe_log="$(mktemp "${TMP_DIR}/waydroid-net.XXXXXX")" || return 1
-    diag_log="$(mktemp "${TMP_DIR}/service-diag.XXXXXX")" || return 1
-    local exact_cmd="sudo ${WAYDROID_NET_SCRIPT} start"
-
-    ensure_sudo
-    local probe_rc=0
-    sudo "$WAYDROID_NET_SCRIPT" start >"$probe_log" 2>&1 || probe_rc=$?
-    # A 0 exit is not enough: some builds print legacy-table errors yet exit 0.
-    # Detect the exact root cause even when `iptables --version` is (nf_tables),
-    # because waydroid-net.sh may invoke iptables-legacy directly.
-    if (( probe_rc == 0 )) && ! grep -Eq "$LEGACY_TABLE_PATTERN" "$probe_log" 2>/dev/null; then
-        NETWORK_READY=1
-        log_ok "Waydroid network probe passed (${exact_cmd})."
-        return 0
-    fi
-    if (( probe_rc == 0 )); then
-        log_warn "waydroid-net.sh exited 0 but printed a legacy iptables table error; treating the network as DOWN."
-    fi
-
-    log_fail "Waydroid network probe failed. Exact failing command: ${exact_cmd}"
-    print_captured_log "$probe_log" 1
-    capture_service_diagnostics "$diag_log"
-    printf '  Captured: journalctl -u %s -n 50 --no-pager (+ waydroid.log tail)\n' "$SERVICE_NAME" >&2
-    print_captured_log "$diag_log" 1
-    detect_legacy_table_error "$probe_log" || detect_legacy_table_error "$diag_log" || true
-    if [[ "$NET_FAILURE_KIND" == "legacy-table" ]]; then
-        log_fail "Root cause: ${NET_FAILURE_REASON}"
-    fi
-
-    log_info "Retrying with a safe network reset: sudo ${WAYDROID_NET_SCRIPT} stop, then ${exact_cmd} ..."
-    if run_with_spinner "Resetting Waydroid network (waydroid-net.sh stop -> start)" waydroid_net_reset; then
-        NETWORK_READY=1
-        log_ok "Waydroid network recovered after stop -> start reset (${exact_cmd})."
-        return 0
-    fi
-
-    # Legacy tables broken but nft works: try the LXC_USE_NFT=true drop-in once.
-    if [[ "$NET_FAILURE_KIND" == "legacy-table" ]] && offer_nft_dropin_retry; then
-        return 0
-    fi
-
-    log_fail "Waydroid network is still down. Exact failing command: ${exact_cmd}"
-    if [[ "$NET_FAILURE_KIND" == "legacy-table" ]]; then
-        log_warn "Root cause: ${NET_FAILURE_REASON}"
-        log_info "Note: 'iptables --version' may report (nf_tables), but waydroid-net.sh invokes iptables-legacy directly; on kernel 7.x legacy tables may be unavailable. Check the packaged script version and rules:"
-        log_info "  grep -n iptables ${WAYDROID_NET_SCRIPT}"
-        log_info "  sudo nft list ruleset"
-    fi
-    network_modules_plan
-    if (( ${#NET_MODULES_TO_LOAD[@]} > 0 )); then
-        local mod=""
-        for mod in "${NET_MODULES_TO_LOAD[@]}"; do
-            log_info "Remediation: sudo modprobe ${mod}"
-        done
-    fi
-    if command -v ss >/dev/null 2>&1; then
-        local line=""
-        log_info "Listeners on DNS/DHCP ports (ss -lntu):"
-        while IFS= read -r line; do
-            [[ -n "$line" ]] && printf '    %s\n' "$line"
-        done < <(ss -lntu 2>/dev/null | grep -E ':(53|67)([[:space:]]|$)' || true)
-    fi
-    log_info "Remediation hints:"
-    log_info "  1. Load modules if needed: sudo modprobe nf_tables ip_tables iptable_nat"
-    log_info "  2. Ensure dnsmasq is installed and free the 192.168.240.1:53/67 ports if another DNS service conflicts."
-    log_info "  3. Inspect: journalctl -u ${SERVICE_NAME} -n 50 --no-pager ; systemctl status ${SERVICE_NAME}"
-    log_info "  4. Retry manually: sudo ${WAYDROID_NET_SCRIPT} stop; ${exact_cmd}"
-    log_info "  5. Check packaged script/rules: grep -n iptables ${WAYDROID_NET_SCRIPT} ; sudo nft list ruleset"
-    log_info "  6. Manual-network mode is opt-in only: re-run with --skip-net-check to skip this probe and verify networking yourself."
-    return 1
-}
-
-session_status_text() {
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 5 waydroid status 2>&1 || true
-    else
-        waydroid status 2>&1 || true
-    fi
-}
-
-stop_smoke_session() {
-    if (( VERIFY_STARTED_SESSION != 1 )); then
-        return 0
-    fi
-    VERIFY_STARTED_SESSION=0
-    timeout 10 waydroid session stop >/dev/null 2>&1 || true
-    if [[ -n "${SMOKE_PID:-}" ]]; then
-        if kill -0 "$SMOKE_PID" 2>/dev/null; then
-            kill "$SMOKE_PID" >/dev/null 2>&1 || true
-        fi
-        wait "$SMOKE_PID" 2>/dev/null || true
-        SMOKE_PID=""
-    fi
-    return 0
-}
-
-installer_cleanup_hook() {
-    # Installed by lib/ui.sh cleanup(): stop only a smoke session we started.
-    stop_smoke_session || true
-}
-
-start_smoke_session() {
-    local st=""
-    st="$(session_status_text)"
-    if grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st"; then
-        VERIFY_PREEXISTING_SESSION=1
-        log_info "A Waydroid session is already running; using it for verification (it will be left running)."
-        return 0
-    fi
-
-    ensure_tmp_dir || return 1
-    SMOKE_LOG="${TMP_DIR}/show-full-ui.log"
-    : > "$SMOKE_LOG" || true
-    printf 'Launching smoke check: waydroid show-full-ui (output: %s)\n' "$SMOKE_LOG"
-
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --signal=TERM 180 waydroid show-full-ui >"$SMOKE_LOG" 2>&1 &
-    else
-        waydroid show-full-ui >"$SMOKE_LOG" 2>&1 &
-    fi
-    SMOKE_PID=$!
-    VERIFY_STARTED_SESSION=1
-
-    local attempt=0
-    for (( attempt = 1; attempt <= 30; attempt++ )); do
-        st="$(session_status_text)"
-        if grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st" \
-            && grep -Eq '^Container:[[:space:]]*RUNNING' <<<"$st"; then
-            printf '%s\n' "$st"
-            return 0
-        fi
-        if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
-            printf 'waydroid show-full-ui exited before the session became RUNNING.\n'
-            if [[ -s "$SMOKE_LOG" ]]; then
-                cat "$SMOKE_LOG"
-            fi
-            return 1
-        fi
-        sleep 2
-    done
-
-    printf 'Timed out waiting for the Waydroid session to become RUNNING.\n'
-    printf 'Last status:\n%s\n' "$st"
-    if [[ -s "$SMOKE_LOG" ]]; then
-        printf 'show-full-ui output:\n'
-        cat "$SMOKE_LOG"
-    fi
-    return 1
-}
-
-query_android_id() {
-    CERT_ANDROID_ID=""
-    local attempt=1 out="" line="" candidate="" found=""
-    for (( attempt = 1; attempt <= 2; attempt++ )); do
-        out="$(timeout 15 waydroid shell -- sh -c "sqlite3 /data/data/*/*/gservices.db 'select * from main where name = \"android_id\";'" 2>&1 || true)"
-        printf 'Attempt %d output: %s\n' "$attempt" "${out:-<empty>}"
-        while IFS= read -r line; do
-            candidate="${line##*|}"
-            candidate="$(printf '%s' "$candidate" | tr -d ' \t\r\"' || true)"
-            if [[ "$candidate" =~ ^[0-9a-fA-F]{16}$ ]]; then
-                found="$candidate"
-                break
-            fi
-        done <<<"$out"
-        if [[ -z "$found" ]]; then
-            found="$(printf '%s' "$out" | grep -oE '[0-9a-fA-F]{16}' | head -n 1 || true)"
-        fi
-        if [[ "$found" =~ ^[0-9a-fA-F]{16}$ ]]; then
-            CERT_ANDROID_ID="$found"
-            CERT_STATUS="ok"
-            return 0
-        fi
-        if (( attempt == 1 )); then
-            sleep 2
-        fi
-    done
-    CERT_STATUS="unavailable"
-    return 1
-}
-
-print_verify_failed_summary() {
-    local stage="${1:-verification}"
-    # Leave the alternate screen first so this diagnostics box stays in scrollback.
-    if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
-    printf '\n'
-    box_top "Verification Failed" "v${SCRIPT_VERSION}"
-    box_status_row "✖" "$C_RED" "Stopped at: ${stage}."
-    box_divider
-    box_row "Installation is NOT marked complete."
-    if [[ -n "${NET_FAILURE_REASON:-}" ]]; then
-        box_divider
-        box_row "Root cause (exact):"
-        box_row_wrapped "${NET_FAILURE_REASON}"
-    fi
-    box_divider
-    box_row "Exact failing command:"
-    box_row_wrapped "sudo ${WAYDROID_NET_SCRIPT} start"
-    box_row "Exact diagnostics:"
-    box_row_wrapped "journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
-    box_row_wrapped "sudo ${WAYDROID_NET_SCRIPT} stop"
-    box_row_wrapped "sudo ${WAYDROID_NET_SCRIPT} start"
-    box_row_wrapped "systemctl status ${SERVICE_NAME}"
-    if [[ "${NET_FAILURE_KIND:-}" == "legacy-table" ]]; then
-        box_row "Check packaged script version:"
-        box_row_wrapped "grep -n iptables ${WAYDROID_NET_SCRIPT}"
-        box_row_wrapped "sudo nft list ruleset"
-        box_row_wrapped "Note: default iptables may be nft while waydroid-net.sh uses iptables-legacy."
-        box_row_wrapped "NFT drop-in: ${NFT_DROPIN_PATH} (Environment=LXC_USE_NFT=true)"
-        box_row_wrapped "sudo systemctl daemon-reload && sudo systemctl restart ${SERVICE_NAME}"
-        if nft_dropin_is_set; then
-            local nline=""
-            box_row "Drop-in already set, but packaged script overrides it:"
-            while IFS= read -r nline; do
-                [[ -n "$nline" ]] && box_row_wrapped "$nline"
-            done < <(grep -nE 'LXC_USE_NFT|iptables-legacy' "$WAYDROID_NET_SCRIPT" 2>/dev/null || true)
-        fi
-    fi
-    box_row "Fix the issue above, then re-run:"
-    box_row_wrapped "./scripts/${SCRIPT_NAME}"
-    if (( ! SKIP_NET_CHECK )); then
-        box_row_wrapped "Manual-network opt-in only: re-run with --skip-net-check to skip the probe and verify networking yourself."
-    fi
-    box_bottom
-}
-
-phase_verify_launch() {
-    if (( SKIP_INIT )); then
-        log_warn "Launch verification deferred (--skip-init): images are not initialized yet."
-        CERT_STATUS="deferred"
-        return 0
-    fi
-    if (( ! IMAGES_READY )); then
-        log_warn "Launch verification deferred: Waydroid images are not ready."
-        CERT_STATUS="deferred"
-        return 0
-    fi
-    if (( ! IMAGE_TYPE_MATCH )); then
-        log_warn "Launch verification deferred: existing ${CURRENT_IMAGE_TYPE} image kept; ${SYSTEM_TYPE} is not installed."
-        CERT_STATUS="deferred"
-        return 0
-    fi
-    if (( ! HAS_SYSTEMD )) || ! service_is_active; then
-        log_warn "Launch verification deferred: ${SERVICE_NAME} is not active (enable it, then launch Waydroid to verify)."
-        CERT_STATUS="deferred"
-        return 0
-    fi
-    if (( ! WAYLAND_OK )); then
-        log_warn "Launch verification deferred: no live Wayland session socket (XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-unset})."
-        log_info "Start Waydroid from a Wayland desktop session (or nested Weston on X11) with: waydroid show-full-ui"
-        CERT_STATUS="deferred"
-        return 0
-    fi
-    if ! command -v waydroid >/dev/null 2>&1; then
-        log_warn "Launch verification deferred: waydroid binary not found."
-        CERT_STATUS="deferred"
-        return 0
-    fi
-
-    if (( SKIP_NET_CHECK )); then
-        log_warn "EXPLICIT OPT-IN: --skip-net-check was passed by the user; skipping the waydroid-net.sh network probe. Networking will NOT be verified by this installer."
-        log_info "Verify networking manually: sudo ${WAYDROID_NET_SCRIPT} start ; sudo nft list ruleset ; journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
-        NETWORK_READY=0
-    else
-        ensure_sudo
-        if ! probe_waydroid_network; then
-            print_verify_failed_summary "network probe (waydroid-net.sh start)"
-            exit 1
-        fi
-    fi
-
-    if ! run_with_spinner "Smoke-launching Waydroid UI (waydroid show-full-ui)" start_smoke_session; then
-        stop_smoke_session || true
-        print_verify_failed_summary "UI smoke launch (waydroid show-full-ui)"
-        exit 1
-    fi
-
-    local st=""
-    st="$(session_status_text)"
-    if ! grep -Eq '^Session:[[:space:]]*RUNNING' <<<"$st"; then
-        stop_smoke_session || true
-        log_fail "waydroid status did not report a RUNNING session after show-full-ui:"
-        printf '%s\n' "$st" >&2
-        print_verify_failed_summary "session status check"
-        exit 1
-    fi
-    VERIFY_READY=1
-    log_ok "Launch smoke check passed: waydroid status reports a RUNNING session."
-
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        if ! run_with_spinner "Querying Google Services Framework android_id" query_android_id; then
-            log_warn "Automatic android_id query failed (sqlite3 or gservices.db may not be ready yet); use the manual command in the summary below."
-        fi
-    fi
-
-    if (( VERIFY_STARTED_SESSION )); then
-        stop_smoke_session || true
-        log_info "Smoke-test session stopped (temporary test state cleaned up); launch Waydroid anytime with: waydroid show-full-ui"
-    elif (( VERIFY_PREEXISTING_SESSION )); then
-        log_info "Pre-existing Waydroid session left running."
-    fi
-    log_ok "Verification passed: service active, network up, UI session reachable."
-}
-
 # ---------------------------------------------------------------------------
 # Plan (check-only)
 # ---------------------------------------------------------------------------
-
-kernel_setup_plan() {
-    MODULES_TO_LOAD=()
-    MODULES_TO_AUTOLOAD=()
-
-    if [[ "$BINDER_STATE" == "needs-load" ]]; then
-        MODULES_TO_LOAD+=("binder_linux")
-    fi
-    if [[ "$ASHMEM_STATE" == "needs-load" ]]; then
-        MODULES_TO_LOAD+=("ashmem_linux")
-    fi
-
-    # Autoload the module at boot if it exists as a loadable module and no
-    # modules-load.d file already lists it.
-    if module_available binder_linux && ! module_autoload_configured binder_linux; then
-        MODULES_TO_AUTOLOAD+=("binder_linux")
-    fi
-    if (( MEMFD_READY == 0 )) && (( ASHMEM_MODULE_AVAILABLE == 1 )) \
-        && ! module_autoload_configured ashmem_linux; then
-        MODULES_TO_AUTOLOAD+=("ashmem_linux")
-    fi
-}
 
 plan_line() {
     local label="$1" text="$2"
@@ -2010,50 +1328,6 @@ print_plan() {
     fi
     plan_line "Packages" "$pkg_text"
 
-    kernel_setup_plan
-    local kernel_text=""
-    if (( ${#MODULES_TO_LOAD[@]} == 0 && ${#MODULES_TO_AUTOLOAD[@]} == 0 )); then
-        kernel_text="no module loading or autoload changes needed"
-    else
-        if (( ${#MODULES_TO_LOAD[@]} > 0 )); then
-            kernel_text="load now with modprobe: ${MODULES_TO_LOAD[*]}"
-        fi
-        if (( ${#MODULES_TO_AUTOLOAD[@]} > 0 )); then
-            if [[ -n "$kernel_text" ]]; then kernel_text+="; "; fi
-            kernel_text+="write ${MODULES_LOAD_CONF} with: ${MODULES_TO_AUTOLOAD[*]}"
-        fi
-    fi
-    plan_line "Kernel" "$kernel_text"
-
-    local image_text=""
-    local plan_type=""
-    local plan_cfg_exists=0
-    plan_type="$(parse_waydroid_image_type)"
-    if waydroid_cfg_exists; then
-        plan_cfg_exists=1
-    fi
-
-    if (( SKIP_INIT )); then
-        image_text="skipped (--skip-init); selected image: ${SYSTEM_TYPE}"
-    elif (( FORCE_REINIT )); then
-        image_text="force re-initialize with sudo waydroid init -s ${SYSTEM_TYPE} -f (stops ${SERVICE_NAME}; may reset app data)"
-    elif (( plan_cfg_exists )) && [[ "$plan_type" != "$SYSTEM_TYPE" ]]; then
-        if [[ "$plan_type" == "VANILLA" && "$SYSTEM_TYPE" == "GAPPS" ]]; then
-            image_text="existing VANILLA detected: prompt to stop ${SERVICE_NAME} and run sudo waydroid init -s GAPPS -f (may reset app data)"
-        else
-            image_text="existing ${plan_type} detected: prompt to stop ${SERVICE_NAME} and run sudo waydroid init -s ${SYSTEM_TYPE} -f (may reset app data)"
-        fi
-    elif waydroid_initialized && [[ "$plan_type" == "$SYSTEM_TYPE" ]]; then
-        image_text="already initialized (${SYSTEM_TYPE}); download will be skipped"
-    else
-        if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-            image_text="sudo waydroid init -s GAPPS - official image with Google Apps / Play Store (~1+ GB; fetched by Waydroid, not bundled)"
-        else
-            image_text="sudo waydroid init -s VANILLA - official minimal Android image (~1+ GB; no Google Apps)"
-        fi
-    fi
-    plan_line "Images" "$image_text"
-
     local service_text=""
     if (( PKG_INSTALLED && HAS_SYSTEMD )) && service_is_enabled && service_is_active; then
         service_text="${SERVICE_NAME} is already enabled and active"
@@ -2062,37 +1336,39 @@ print_plan() {
     fi
     plan_line "Service" "$service_text"
 
+    local image_text=""
+    local plan_type=""
+    plan_type="$(parse_waydroid_image_type)"
+    if waydroid_initialized; then
+        image_text="already initialized (${plan_type}); left untouched by core installer"
+    elif waydroid_cfg_exists; then
+        image_text="config present (${plan_type}), incomplete; provision via scripts/install-gapps-image.sh"
+    else
+        image_text="not provisioned here; run scripts/install-gapps-image.sh (GAPPS default or VANILLA)"
+    fi
+    plan_line "Images" "$image_text"
+
     network_modules_plan
     local network_text=""
     if (( ${#NET_MODULES_UNAVAILABLE[@]} > 0 )); then
-        network_text="FAIL: kernel modules unavailable: ${NET_MODULES_UNAVAILABLE[*]} (install a kernel with nf_tables/ip_tables/iptable_nat)"
+        network_text="FAIL: kernel modules unavailable: ${NET_MODULES_UNAVAILABLE[*]} (see scripts/fix-waydroid-net.sh)"
     elif (( ${#NET_MODULES_TO_LOAD[@]} > 0 )); then
-        network_text="load with modprobe: ${NET_MODULES_TO_LOAD[*]}; persist in ${MODULES_LOAD_CONF}; probe waydroid-net.sh"
+        network_text="detection only here: ${NET_MODULES_TO_LOAD[*]} not loaded; fix with scripts/fix-waydroid-net.sh"
     elif [[ -z "${DNSMASQ_BIN:-}" ]]; then
-        network_text="dnsmasq missing (installed with Waydroid/LXC packages); probe waydroid-net.sh"
+        network_text="detection only here: dnsmasq missing (arrives with packages); verify with scripts/fix-waydroid-net.sh"
     else
-        network_text="nf_tables/ip_tables/iptable_nat ready; dnsmasq present; probe waydroid-net.sh start"
+        network_text="detection only here: modules/dnsmasq present; verify with scripts/fix-waydroid-net.sh"
     fi
     if [[ -n "${NET_PORT_CONFLICT:-}" ]]; then
         network_text+="; port note: ${NET_PORT_CONFLICT}"
     fi
     iptables_backend_probe
     if iptables_needs_nft_switch; then
-        network_text+="; offer nft alternatives switch (iptables/ip6tables)"
+        network_text+="; legacy default (fix script can switch to nft alternatives)"
     fi
     plan_line "Network" "$network_text"
 
-    local verify_text=""
-    if (( SKIP_NET_CHECK )); then
-        verify_text="network probe SKIPPED via explicit --skip-net-check opt-in (manual verification required), smoke-launch waydroid show-full-ui until RUNNING"
-    elif (( SKIP_INIT )); then
-        verify_text="deferred (--skip-init)"
-    elif [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        verify_text="probe waydroid-net.sh start (stop -> start retry on failure), smoke-launch waydroid show-full-ui until RUNNING, query android_id for Play certification"
-    else
-        verify_text="probe waydroid-net.sh start (stop -> start retry on failure), smoke-launch waydroid show-full-ui until RUNNING"
-    fi
-    plan_line "Verify" "$verify_text"
+    plan_line "Verify" "core only: package installed + ${SERVICE_NAME} active (network/image checks live in their own scripts)"
 
     printf '\n  %sEvery privileged phase asks for confirmation unless --yes is given.%s\n' "$C_DIM" "$C_RESET"
 }
@@ -2283,206 +1559,6 @@ phase_packages() {
     log_ok "Waydroid installed: $(package_version)"
 }
 
-phase_kernel_config() {
-    kernel_setup_plan
-    if (( ${#MODULES_TO_LOAD[@]} == 0 && ${#MODULES_TO_AUTOLOAD[@]} == 0 )); then
-        log_ok "Kernel modules: binder support is active and autoload is already configured or built in."
-        return 0
-    fi
-
-    if (( ${#MODULES_TO_LOAD[@]} > 0 )); then
-        log_info "Will load now with modprobe: ${MODULES_TO_LOAD[*]}"
-    fi
-    if (( ${#MODULES_TO_AUTOLOAD[@]} > 0 )); then
-        log_info "Will write ${MODULES_LOAD_CONF} to autoload at boot: ${MODULES_TO_AUTOLOAD[*]}"
-    fi
-
-    if ! confirm "Apply kernel module configuration (modprobe and/or ${MODULES_LOAD_CONF})?"; then
-        log_warn "Kernel module configuration declined."
-        if [[ "$BINDER_STATE" == "needs-load" || "$ASHMEM_STATE" == "needs-load" ]]; then
-            log_fail "Required kernel support is not active; Waydroid cannot run until you load it manually (for example: sudo modprobe binder_linux) or re-run this script."
-            exit 1
-        fi
-        if (( ${#MODULES_TO_AUTOLOAD[@]} > 0 )); then
-            log_info "Waydroid can still work now, but the module may not load automatically after reboot until configured."
-        fi
-        return 0
-    fi
-
-    ensure_sudo
-
-    local mod=""
-    for mod in "${MODULES_TO_LOAD[@]}"; do
-        ensure_sudo
-        if ! run_with_spinner "Loading kernel module: ${mod}" sudo modprobe "$mod"; then
-            log_fail "modprobe ${mod} failed. If Secure Boot is enabled, the module may be unsigned or blocked."
-            log_info "Inspect: mokutil --sb-state; sudo dmesg | tail -n 30"
-            log_info "Then retry: sudo modprobe ${mod}"
-            exit 1
-        fi
-    done
-
-    if [[ "$BINDER_STATE" == "needs-load" ]]; then
-        if ! grep -qw binder /proc/filesystems 2>/dev/null; then
-            log_fail "binder_linux was loaded, but 'binder' is still missing from /proc/filesystems."
-            exit 1
-        fi
-        BINDER_STATE="ready"
-        log_ok "binderfs is now available."
-    fi
-    if [[ "$ASHMEM_STATE" == "needs-load" ]]; then
-        if [[ ! -e /dev/ashmem ]] && ! module_loaded ashmem_linux; then
-            log_fail "ashmem_linux was loaded, but /dev/ashmem is still missing."
-            exit 1
-        fi
-        ASHMEM_STATE="ready"
-        log_ok "ashmem_linux is now available."
-    fi
-
-    if (( ${#MODULES_TO_AUTOLOAD[@]} > 0 )); then
-        local desired="# Added by install-waydroid.sh - load Android kernel modules for Waydroid"
-        local backup=""
-        for mod in "${MODULES_TO_AUTOLOAD[@]}"; do
-            desired+=$'\n'"${mod}"
-        done
-        desired+=$'\n'
-
-        if [[ -f "$MODULES_LOAD_CONF" ]]; then
-            backup="${MODULES_LOAD_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
-            if ! sudo cp -a "$MODULES_LOAD_CONF" "$backup"; then
-                log_fail "Failed to back up existing ${MODULES_LOAD_CONF}."
-                exit 1
-            fi
-            log_warn "Existing ${MODULES_LOAD_CONF} backed up to ${backup}"
-        fi
-        if ! printf '%s' "$desired" | sudo tee "$MODULES_LOAD_CONF" >/dev/null; then
-            log_fail "Failed to write ${MODULES_LOAD_CONF}."
-            exit 1
-        fi
-        sudo chmod 0644 "$MODULES_LOAD_CONF" || true
-        log_ok "Wrote ${MODULES_LOAD_CONF} (${MODULES_TO_AUTOLOAD[*]})."
-    fi
-}
-
-phase_init() {
-    if (( SKIP_INIT )); then
-        log_info "Skipping Waydroid image initialization (--skip-init); selected image: ${SYSTEM_TYPE}."
-        return 0
-    fi
-    if ! command -v waydroid >/dev/null 2>&1; then
-        log_warn "Waydroid binary not found; skipping image initialization."
-        return 0
-    fi
-
-    local cfg="/var/lib/waydroid/waydroid.cfg"
-    local cfg_exists=0 current_type="NONE" need_force=0
-    if [[ -f "$cfg" ]]; then
-        cfg_exists=1
-    fi
-    current_type="$(parse_waydroid_image_type "$cfg")"
-    CURRENT_IMAGE_TYPE="$current_type"
-
-    # Already initialized with the selected image and no forced reinit requested.
-    if (( cfg_exists && ! FORCE_REINIT )) \
-        && [[ "$current_type" == "$SYSTEM_TYPE" ]] && waydroid_initialized; then
-        IMAGES_READY=1
-        INITIALIZED=1
-        IMAGE_TYPE_MATCH=1
-        log_ok "Waydroid images are already initialized (${SYSTEM_TYPE}); skipping download."
-        return 0
-    fi
-
-    # Decide whether a destructive (-f) re-initialization is needed.
-    if (( FORCE_REINIT )); then
-        need_force=1
-        if (( cfg_exists )); then
-            log_warn "--force-reinit requested: replacing existing Waydroid image (${current_type}) with ${SYSTEM_TYPE}; Android app data and settings may be reset."
-        fi
-    elif (( cfg_exists )) && [[ "$current_type" != "$SYSTEM_TYPE" ]]; then
-        if [[ "$current_type" == "VANILLA" && "$SYSTEM_TYPE" == "GAPPS" ]]; then
-            log_warn "Existing Waydroid installation is configured as VANILLA (no Google Apps)."
-        else
-            log_warn "Existing Waydroid installation is configured as ${current_type}, but the selected image is ${SYSTEM_TYPE}."
-        fi
-        log_warn "Switching images stops ${SERVICE_NAME}, runs 'sudo waydroid init -s ${SYSTEM_TYPE} -f', and may reset Android app data, installed apps, and settings."
-        if ! confirm "Re-initialize Waydroid with ${SYSTEM_TYPE} now? Existing app data may be reset."; then
-            log_warn "Re-initialization declined; keeping the existing ${current_type} image."
-            if waydroid_initialized; then
-                IMAGES_READY=1
-                INITIALIZED=1
-            else
-                IMAGES_READY=0
-                INITIALIZED=0
-            fi
-            IMAGE_TYPE_MATCH=0
-            CURRENT_IMAGE_TYPE="$current_type"
-            return 0
-        fi
-        need_force=1
-    fi
-
-    if (( need_force )); then
-        log_warn "Re-initializing Waydroid with ${SYSTEM_TYPE} (-f). Existing Android app data and settings may be reset."
-        if (( HAS_SYSTEMD )); then
-            ensure_sudo
-            if ! run_with_spinner "Stopping ${SERVICE_NAME} before re-initialization" \
-                sudo systemctl stop "$SERVICE_NAME"; then
-                log_fail "Could not stop ${SERVICE_NAME}; refusing to force re-initialize while the container may still be running."
-                exit 1
-            fi
-            if service_is_active; then
-                log_fail "${SERVICE_NAME} is still active after stopping; aborting forced re-initialization."
-                exit 1
-            fi
-            log_ok "${SERVICE_NAME} stopped."
-        fi
-        ensure_sudo
-        if ! run_with_spinner "Re-initializing Waydroid images (${SYSTEM_TYPE}, force)" \
-            sudo waydroid init -s "$SYSTEM_TYPE" -f; then
-            log_fail "waydroid init -s ${SYSTEM_TYPE} -f failed. Check network access to ota.waydro.id and SourceForge, then retry."
-            log_info "Inspect logs with: waydroid log"
-            exit 1
-        fi
-    else
-        log_info "Selected image: ${SYSTEM_TYPE}."
-        if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-            log_info "The official GAPPS image (Google Apps / Play Store) is fetched directly by Waydroid's 'waydroid init -s GAPPS' (~1+ GB). No Google binaries are bundled by this script."
-        else
-            log_info "The official VANILLA image (minimal Android, no Google Apps) is fetched directly by Waydroid's 'waydroid init -s VANILLA' (~1+ GB)."
-        fi
-        log_info "Command: sudo waydroid init -s ${SYSTEM_TYPE}"
-        if ! confirm "Download official Waydroid ${SYSTEM_TYPE} images (~1+ GB) and initialize now?"; then
-            log_warn "Image initialization declined. Run later: sudo waydroid init -s ${SYSTEM_TYPE}"
-            return 0
-        fi
-
-        ensure_sudo
-        if ! run_with_spinner "Downloading & initializing Waydroid images (${SYSTEM_TYPE})" \
-            sudo waydroid init -s "$SYSTEM_TYPE"; then
-            log_fail "waydroid init -s ${SYSTEM_TYPE} failed. Check network access to ota.waydro.id and SourceForge, then retry."
-            log_info "Inspect logs with: waydroid log"
-            exit 1
-        fi
-    fi
-
-    if ! waydroid_initialized; then
-        log_fail "waydroid init finished, but expected configuration/images are incomplete under /var/lib/waydroid."
-        exit 1
-    fi
-    local verified_type=""
-    verified_type="$(parse_waydroid_image_type "$cfg")"
-    if [[ "$verified_type" == "$SYSTEM_TYPE" ]]; then
-        log_ok "Verified waydroid.cfg image type: ${verified_type}."
-    else
-        log_warn "waydroid.cfg reports image type '${verified_type}' instead of '${SYSTEM_TYPE}'."
-    fi
-    IMAGES_READY=1
-    INITIALIZED=1
-    IMAGE_TYPE_MATCH=1
-    CURRENT_IMAGE_TYPE="$SYSTEM_TYPE"
-    log_ok "Waydroid images initialized (${SYSTEM_TYPE})."
-}
-
 phase_service() {
     if (( ! HAS_SYSTEMD )); then
         log_warn "Skipping ${SERVICE_NAME}: systemd is not available."
@@ -2523,6 +1599,37 @@ phase_service() {
 # Final / check-only reports
 # ---------------------------------------------------------------------------
 
+phase_verify_core() {
+    # Core-only verification: package present + service active (when systemd
+    # is available and the user did not decline starting it). Network/image
+    # verification intentionally lives in fix-waydroid-net.sh /
+    # install-gapps-image.sh.
+    local ok=1
+    if package_installed; then
+        log_ok "Package installed: waydroid $(package_version)."
+        PKG_INSTALLED=1
+    else
+        log_fail "waydroid package is not installed after the package phase."
+        ok=0
+    fi
+    if (( HAS_SYSTEMD )); then
+        if service_is_active; then
+            SERVICE_READY=1
+            log_ok "${SERVICE_NAME} is active."
+        elif (( SERVICE_READY )); then
+            log_ok "${SERVICE_NAME} was enabled/active."
+        else
+            log_warn "${SERVICE_NAME} is not active (start it with: sudo systemctl enable --now ${SERVICE_NAME})."
+        fi
+    fi
+    if (( ok )); then
+        VERIFY_READY=1
+        log_ok "Core installation verified (package + service)."
+        return 0
+    fi
+    return 1
+}
+
 print_blocked_summary() {
     box_top "Installation Blocked" "v${SCRIPT_VERSION}"
     box_status_row "✖" "$C_RED" "${FAILURES} blocking pre-flight check(s) failed (${WARNINGS} warning(s))."
@@ -2531,42 +1638,6 @@ print_blocked_summary() {
     box_row "Fix the issues printed above, then re-run:"
     box_row "    ./scripts/${SCRIPT_NAME} --check-only"
     box_bottom
-}
-
-print_gapps_certification() {
-    # $1 = "final" (after installation) or "check-only"; uses CERT_* when known.
-    local context="${1:-final}"
-    printf '\n  %sGoogle Play certification (required for Play Store with GAPPS):%s\n' "$C_BOLD" "$C_RESET"
-    if [[ "$context" == "final" && "${CERT_STATUS:-}" == "ok" && -n "${CERT_ANDROID_ID:-}" ]]; then
-        printf '  %sAndroid ID:%s %s%s%s\n' "$C_BOLD" "$C_RESET" "$C_CYAN" "$CERT_ANDROID_ID" "$C_RESET"
-        printf '  Register it with Google (manual step; nothing is submitted automatically):\n'
-        printf '    1. Open %s%s%s\n' "$C_CYAN" "$GAPPS_CERT_URL" "$C_RESET"
-        printf '    2. Sign in, enter the Android ID above, and submit the registration.\n'
-        printf '    3. Restart the session:  waydroid session stop\n'
-        printf '    4. Relaunch and re-verify:  waydroid show-full-ui  (then open the Play Store)\n'
-        printf '  Manual fallback command:\n'
-        printf '    %s\n' "$PLAY_CERT_CMD"
-        return 0
-    fi
-
-    if [[ "$context" == "check-only" ]]; then
-        printf '  After installing GAPPS and starting Waydroid, get your Android ID:\n'
-    elif (( IMAGES_READY && IMAGE_TYPE_MATCH )); then
-        if [[ "${CERT_STATUS:-}" == "unavailable" ]]; then
-            printf '  Automatic query failed (sqlite3 or gservices.db may not be ready yet). Run this manually once Waydroid has fully booted:\n'
-        else
-            printf '  With Waydroid running, get your Android ID:\n'
-        fi
-    else
-        printf '  Once GAPPS is initialized and Waydroid is running, get your Android ID:\n'
-    fi
-    printf '    %s\n' "$PLAY_CERT_CMD"
-    printf '  Register it with Google (manual step; nothing is submitted automatically):\n'
-    printf '    1. Open %s%s%s\n' "$C_CYAN" "$GAPPS_CERT_URL" "$C_RESET"
-    printf '    2. Sign in, enter the returned Android ID, and submit the registration.\n'
-    printf '    3. Restart the session:  waydroid session stop\n'
-    printf '    4. Relaunch and re-verify:  waydroid show-full-ui  (then open the Play Store)\n'
-    printf '  The Play Store will not work reliably until this device ID is registered.\n'
 }
 
 print_check_only_summary() {
@@ -2586,16 +1657,10 @@ print_check_only_summary() {
         box_row "Fix the issues printed above, then re-run:"
         box_row "    ./scripts/${SCRIPT_NAME} --check-only"
     fi
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        box_row "Selected image: GAPPS (Google Apps / Play Store)"
-    else
-        box_row "Selected image: VANILLA (minimal Android)"
-    fi
+    box_row "Core installer only: package + service."
+    box_row "Images: ./scripts/install-gapps-image.sh"
+    box_row "Network fixes: ./scripts/fix-waydroid-net.sh"
     box_bottom
-
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        print_gapps_certification "check-only"
-    fi
 }
 
 print_final_summary() {
@@ -2608,80 +1673,44 @@ print_final_summary() {
         box_status_row "!" "$C_YELLOW" "Package   not installed"
     fi
 
-    if (( IMAGES_READY )); then
-        if (( IMAGE_TYPE_MATCH )); then
-            box_status_row "✔" "$C_GREEN" "Images    initialized (${SYSTEM_TYPE})"
-        else
-            box_status_row "!" "$C_YELLOW" "Images    existing ${CURRENT_IMAGE_TYPE} kept; ${SYSTEM_TYPE} not installed"
-        fi
-    else
-        box_status_row "!" "$C_YELLOW" "Images    not initialized (${SYSTEM_TYPE} selected)"
-    fi
-
     if (( SERVICE_READY )); then
         box_status_row "✔" "$C_GREEN" "Service   ${SERVICE_NAME} enabled & active"
     else
         box_status_row "!" "$C_YELLOW" "Service   not enabled/active"
     fi
 
-    if (( NETWORK_READY )); then
-        box_status_row "✔" "$C_GREEN" "Network   waydroid-net probe passed"
-    else
-        box_status_row "!" "$C_YELLOW" "Network   not verified (waydroid-net)"
-    fi
-
     if (( VERIFY_READY )); then
-        box_status_row "✔" "$C_GREEN" "Launch    UI smoke check passed (RUNNING)"
+        box_status_row "✔" "$C_GREEN" "Core      package + service verified"
     else
-        box_status_row "!" "$C_YELLOW" "Launch    not verified (show-full-ui)"
+        box_status_row "!" "$C_YELLOW" "Core      verification incomplete"
     fi
 
-    if (( ! IMAGES_READY || ! IMAGE_TYPE_MATCH || ! SERVICE_READY || ! NETWORK_READY || ! VERIFY_READY )); then
+    if (( INITIALIZED )); then
+        box_status_row "✔" "$C_GREEN" "Images    detected: ${CURRENT_IMAGE_TYPE} (left untouched)"
+    else
+        box_status_row "!" "$C_YELLOW" "Images    not provisioned by core installer"
+    fi
+
+    if (( ! SERVICE_READY )); then
         box_divider
         box_row "Finish remaining setup:"
-        if (( IMAGES_READY && ! IMAGE_TYPE_MATCH )); then
-            box_row "    Stop ${SERVICE_NAME}, then run:"
-            box_row "    sudo waydroid init -s ${SYSTEM_TYPE} -f"
-        elif (( ! IMAGES_READY )); then
-            box_row "    sudo waydroid init -s ${SYSTEM_TYPE}"
-        fi
-        if (( ! SERVICE_READY )); then
-            box_row "    sudo systemctl enable --now ${SERVICE_NAME}"
-        fi
-        if (( IMAGES_READY && SERVICE_READY && ! NETWORK_READY )); then
-            box_row "    sudo ${WAYDROID_NET_SCRIPT} stop"
-            box_row "    sudo ${WAYDROID_NET_SCRIPT} start"
-        fi
-        if (( IMAGES_READY && SERVICE_READY && NETWORK_READY && ! VERIFY_READY )); then
-            box_row "    waydroid show-full-ui"
-        fi
+        box_row "    sudo systemctl enable --now ${SERVICE_NAME}"
     fi
 
     box_divider
     box_row "Next steps"
-    box_row "  1. Launch Waydroid (Wayland session required):"
+    box_row "  1. Networking/kernel (required if sessions fail to start):"
+    box_row "       ./scripts/fix-waydroid-net.sh"
+    box_row "  2. Google image / GApps (Play Store; GAPPS default):"
+    box_row "       ./scripts/install-gapps-image.sh"
+    if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
+        box_row "  3. Play certification (GAPPS already present):"
+        box_row "       ./scripts/play-register.sh"
+    fi
+    box_row "  4. Launch Waydroid (Wayland session required):"
     box_row "       waydroid show-full-ui"
-    box_row "     or choose Waydroid from the application menu."
-    box_row "  2. Verify (while Waydroid is running):"
-    box_row "       waydroid status"
-    box_row "       waydroid prop get persist.waydroid.multi_windows"
-    box_row "       waydroid prop get ro.hardware.egl"
-    box_row "       sudo systemctl status ${SERVICE_NAME}"
-    box_divider
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        box_row "Selected image: GAPPS (Google Apps / Play Store)"
-        box_row "Play Store certification steps are printed below."
-        box_row "ARM translation (libndk/libhoudini) is not installed."
-    else
-        box_row "Selected image: VANILLA (no Google Apps)."
-        box_row "Use --system GAPPS if you want Play Store support."
-        box_row "ARM translation (libndk/libhoudini) is not installed."
-    fi
+    box_row "  5. Verify service:  sudo systemctl status ${SERVICE_NAME}"
     box_bottom
-
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        print_gapps_certification "final"
-    fi
 
     if [[ "$DISPLAY_SERVER" == "x11" ]]; then
         printf '\n'
@@ -2770,8 +1799,8 @@ wizard_confirm_setup() {
 
 wizard_completion_prompt() {
     # Screen 4 footer prompt (after the summary, on the normal screen).
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        log_info "Next: register the Android ID above, then run: ${PLAY_CERT_CMD}"
+    if [[ "$CURRENT_IMAGE_TYPE" == "GAPPS" ]]; then
+        log_info "GAPPS image already present: certify with scripts/play-register.sh."
         if [[ -t 0 ]] && (( ! ASSUME_YES )); then
             local key=""
             printf '  [P] Run scripts/play-register.sh  |  [Enter/Q] Finish: '
@@ -2796,7 +1825,7 @@ wizard_completion_prompt() {
             fi
         fi
     else
-        log_info "VANILLA selected: no Play certification step. Re-run with --system GAPPS if needed."
+        log_info "Next: ./scripts/install-gapps-image.sh (GAPPS default), then ./scripts/fix-waydroid-net.sh if networking fails."
     fi
     return 0
 }
@@ -2823,11 +1852,13 @@ main() {
                     exit 2
                 fi
                 SYSTEM_TYPE="${2^^}"
+                SYSTEM_FLAG_GIVEN=1
                 shift
                 ;;
             --system=*)
                 SYSTEM_TYPE="${1#*=}"
                 SYSTEM_TYPE="${SYSTEM_TYPE^^}"
+                SYSTEM_FLAG_GIVEN=1
                 ;;
             -h|--help)    usage; exit 0 ;;
             --)           shift; break ;;
@@ -2846,7 +1877,7 @@ main() {
     fi
 
     case "$SYSTEM_TYPE" in
-        GAPPS|VANILLA) ;;
+        ""|GAPPS|VANILLA) ;;
         *)
             log_fail "Invalid --system value '${SYSTEM_TYPE}'. Expected GAPPS or VANILLA."
             exit 2
@@ -2882,6 +1913,15 @@ main() {
     ui_init
     init_results
     print_banner
+    if (( SYSTEM_FLAG_GIVEN )); then
+        log_warn "Compatibility note: --system ${SYSTEM_TYPE} is accepted but image provisioning moved to ./scripts/install-gapps-image.sh; this core installer ignores it."
+    fi
+    if (( FORCE_REINIT || SKIP_INIT )); then
+        log_warn "Compatibility note: --force-reinit/--skip-init no longer apply to the core installer; see ./scripts/install-gapps-image.sh."
+    fi
+    if (( SKIP_NET_CHECK )); then
+        log_warn "Compatibility note: --skip-net-check is a no-op in the core installer (it never probes the network); see ./scripts/fix-waydroid-net.sh."
+    fi
 
     if (( CHECK_ONLY )); then
         # ---- Check-only flow (no alternate screen, no pauses) -------------
@@ -2905,7 +1945,7 @@ main() {
             log_fail "Pre-flight: ${FAILURES} blocking check(s) failed, ${WARNINGS} warning(s)."
         fi
 
-        step_begin "Reviewing ${SYSTEM_TYPE} install plan"
+        step_begin "Reviewing core install plan"
         print_plan
 
         step_begin "Preparing check-only report"
@@ -2936,7 +1976,7 @@ main() {
     elif (( HAS_SYSTEMD )); then
         svc_state="inactive"
     fi
-    log_info "Detected state: image=${CURRENT_IMAGE_TYPE} (selected ${SYSTEM_TYPE}) · package installed=${PKG_INSTALLED} · service=${svc_state}"
+    log_info "Detected state: image=${CURRENT_IMAGE_TYPE} · package installed=${PKG_INSTALLED} · service=${svc_state}"
     if (( FAILURES == 0 )); then
         log_ok "Pre-flight: all blocking checks passed (${WARNINGS} warning(s))."
     else
@@ -2953,35 +1993,27 @@ main() {
 
     # ---- Wizard Screen 2: image & action selection ------------------------
     wizard_header "Screen 2/4 - Image & Action Selection" "Review the plan; confirm before anything is modified."
-    log_info "Detected image: ${CURRENT_IMAGE_TYPE} · selected image: ${SYSTEM_TYPE}"
-    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
-        log_info "GAPPS includes Google Apps / Play Store (fetched by Waydroid; nothing is bundled here)."
-    else
-        log_info "VANILLA is the minimal image without Google Apps."
-    fi
+    log_info "Detected image: ${CURRENT_IMAGE_TYPE} (left untouched by the core installer)"
+    log_info "Image provisioning is separate: ./scripts/install-gapps-image.sh (GAPPS default)"
+    log_info "Network/kernel fixes are separate: ./scripts/fix-waydroid-net.sh"
     print_plan
     wizard_confirm_setup
 
     # ---- Wizard Screen 3: execution ---------------------------------------
-    wizard_header "Screen 3/4 - Execution" "Packages, modules, images, service, network and launch verification."
+    wizard_header "Screen 3/4 - Execution" "Core package install, service start, and core verification."
     CURRENT_STEP=0
     LAST_PROGRESS=0
-    TOTAL_STEPS=5
+    TOTAL_STEPS=3
     step_begin "Installing packages"
     phase_packages
-    step_begin "Configuring kernel & network modules"
-    phase_kernel_config
-    phase_network_repair
-    step_begin "Initializing ${SYSTEM_TYPE} image"
-    phase_init
     step_begin "Starting container service"
     phase_service
-    step_begin "Verifying network & launching ${SYSTEM_TYPE} UI"
-    phase_verify_launch
+    step_begin "Verifying core installation"
+    phase_verify_core
 
     # ---- Wizard Screen 4: completion summary (normal screen) --------------
     wizard_leave
-    wizard_header "Screen 4/4 - Completion Summary" "Final status, next steps, and Play certification."
+    wizard_header "Screen 4/4 - Completion Summary" "Final status and next steps (network fixes, Google image)."
     print_final_summary
     wizard_completion_prompt
 }

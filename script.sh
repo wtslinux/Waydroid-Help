@@ -164,7 +164,7 @@ CATEGORIES=("Core Setup" "Google & Apps" "Desktop & Tweaks" "System & Repo")
 
 # Items are stored as "label|path-or-action|kind" per category.
 declare -A CAT_ITEMS=()
-CAT_ITEMS["Core Setup"]=$'Install/Repair Waydroid|scripts/install-waydroid.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
+CAT_ITEMS["Core Setup"]=$'Install/Repair Waydroid|scripts/install-waydroid.sh|tool\nFix Network/Kernel|scripts/fix-waydroid-net.sh|tool\nGoogle Image/GApps Setup|scripts/install-gapps-image.sh|tool\nUninstall Waydroid|scripts/uninstall-waydroid.sh|tool\nService & Network Diagnostics|diagnostics|action'
 CAT_ITEMS["Google & Apps"]=$'Google Play Certification / Android ID|scripts/play-register.sh|tool\nDebloat Unwanted Apps|scripts/debloat-gapps.sh|tool'
 CAT_ITEMS["Desktop & Tweaks"]=$'Hide/Restore Desktop Shortcuts|scripts/hide-shortcuts.sh|tool\nARM Translator Guide|scripts/arm-translator.sh|tool'
 CAT_ITEMS["System & Repo"]=$'Re-run System Detection|redetect|action\nCheck Script Health|health|action'
@@ -605,6 +605,14 @@ forward_args_for() {
     (( NO_ANIM )) && printf '%s\n' "--no-anim"
     case "$path" in
         scripts/install-waydroid.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--check-only"
+            ;;
+        scripts/fix-waydroid-net.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--dry-run"
+            ;;
+        scripts/install-gapps-image.sh)
             (( ASSUME_YES )) && printf '%s\n' "--yes"
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
             ;;
