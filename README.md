@@ -19,6 +19,7 @@ waydroid-toolkit/
 │   └── ui.sh                  # Shared TUI/spinner/animation helpers (sourced by scripts)
 ├── scripts/
 │   ├── install-waydroid.sh    # GAPPS-enabled installer (this document)
+│   ├── uninstall-waydroid.sh  # Safe removal (dry-run by default preview)
 │   └── play-register.sh       # Extract + highlight android_id for Play registration
 ├── configs/
 │   └── .gitkeep               # Future config files
@@ -29,7 +30,7 @@ waydroid-toolkit/
 └── README.md
 ```
 
-Planned modular scripts (not created yet): `uninstall-waydroid.sh`, `hide-shortcuts.sh`, `debloat-gapps.sh`, and `arm-translator.sh`. They will be added incrementally and will reuse `lib/ui.sh`.
+Planned modular scripts (not created yet): `hide-shortcuts.sh`, `debloat-gapps.sh`, and `arm-translator.sh`. They will be added incrementally and will reuse `lib/ui.sh`.
 
 ## Supported systems
 
@@ -121,6 +122,19 @@ Options:
 - `-h`, `--help` — usage.
 
 Do **not** run the script as root or with `sudo ./scripts/install-waydroid.sh`; it calls `sudo` only for the phases you approve.
+
+## Uninstalling Waydroid
+
+`scripts/uninstall-waydroid.sh` (also in the Core Setup menu) first reports everything it finds — package, `waydroid-container.service`, running session/processes, systemd drop-ins, `/var/lib/waydroid`, `waydroid-extra` dirs, per-user data/cache, module configs, APT repo files, desktop shortcuts, the `waydroid0` bridge, and any `waydroid-net.sh.bak` (restored before purge so removal is clean). The toolkit repository itself is never deleted.
+
+```bash
+bash -n scripts/uninstall-waydroid.sh
+./scripts/uninstall-waydroid.sh --dry-run   # preview only; changes nothing
+./scripts/uninstall-waydroid.sh             # interactive confirmation
+./scripts/uninstall-waydroid.sh --yes       # non-interactive removal + verification
+```
+
+Removal stops the session/service, restores the `.bak`, purges the package (+ autoremove on Debian/Ubuntu), deletes the discovered artifacts, reloads systemd, removes `waydroid0`, then verifies no `waydroid` binary, active service, or `/var/lib/waydroid` remains. A fresh install afterwards is just `./scripts/install-waydroid.sh`.
 
 ## Terminal UI and accessibility
 

@@ -611,6 +611,10 @@ forward_args_for() {
         scripts/play-register.sh)
             (( CHECK_ONLY )) && printf '%s\n' "--check-only"
             ;;
+        scripts/uninstall-waydroid.sh)
+            (( ASSUME_YES )) && printf '%s\n' "--yes"
+            (( CHECK_ONLY )) && printf '%s\n' "--dry-run"
+            ;;
         *)
             ;;
     esac
