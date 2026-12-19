@@ -75,6 +75,9 @@ if (( UI_AVAILABLE == 0 )); then
     }
     cursor_hide() { :; }
     cursor_show() { :; }
+    ui_enter_alt_screen() { :; }
+    ui_leave_alt_screen() { :; }
+    ui_clear_screen() { if (( ANIM_ENABLED && COLOR_ENABLED )); then printf '\033[2J\033[H'; fi; }
     repeat_char() { local out=""; printf -v out '%*s' "$2" ''; printf '%s' "${out// /$1}"; }
     fit_text() { local t="${1:-}"; if (( ${#t} > $2 )); then t="${t:0:$2-1}…"; fi; printf '%s' "$t"; }
     pad_text() { local t="${1:-}"; if (( ${#t} > $2 )); then t="$(fit_text "$t" "$2")"; fi; printf '%s%*s' "$t" $(( $2 - ${#t} )) ''; }
@@ -367,7 +370,9 @@ item_tag() {
 }
 
 clear_screen() {
-    if (( ANIM_ENABLED && COLOR_ENABLED )); then
+    if declare -F ui_clear_screen >/dev/null 2>&1; then
+        ui_clear_screen
+    elif (( ANIM_ENABLED && COLOR_ENABLED )); then
         printf '\033[2J\033[H'
     fi
 }
@@ -458,13 +463,13 @@ render_menu() {
 
 pause_return() {
     if is_tty_input; then
-        printf '\n  Press any key to return to the menu...'
+        printf '\n  Press Enter to return to menu...'
         # shellcheck disable=SC2034
         local _discard=""
         IFS= read -rsn1 _discard || true
         printf '\n'
     elif [[ -t 0 ]]; then
-        read -r -p "  Press Enter to return to the menu... " || true
+        read -r -p "  Press Enter to return to menu... " || true
     fi
     return 0
 }
@@ -575,20 +580,27 @@ run_selected() {
                 action_redetect
                 ;;
             health)
+                # Scrolling output reads better on the normal screen.
+                if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
                 local rc=0
                 action_health || rc=$?
                 if (( rc != 0 )); then
                     log_warn "Health check reported problems (exit ${rc})."
                 fi
                 pause_return
+                if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+                detect_system_summary
                 ;;
             diagnostics)
+                if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
                 local rc=0
                 action_diagnostics || rc=$?
                 if (( rc != 0 )); then
                     log_warn "Diagnostics finished with issues (exit ${rc})."
                 fi
                 pause_return
+                if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+                detect_system_summary
                 ;;
         esac
         return 0
@@ -609,6 +621,10 @@ run_selected() {
         [[ -n "$f" ]] && fwd+=("$f")
     done < <(forward_args_for "$path")
 
+    # Clean handoff: leave the alternate screen so the child tool owns the
+    # normal screen (its own wizard may enter alt-screen itself), then
+    # re-enter and redraw the same category/page when it returns.
+    if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
     log_step "Launching: ${label}"
     printf '  %s' "$path"
     if (( ${#fwd[@]} > 0 )); then
@@ -623,6 +639,8 @@ run_selected() {
         log_warn "'${label}' exited with code ${rc}."
     fi
     pause_return
+    detect_system_summary
+    if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
     return 0
 }
 
@@ -811,7 +829,10 @@ main() {
     detect_system_summary
 
     if is_tty_input; then
+        # Full-screen menu shell; lib gates this off for --no-anim/NO_COLOR.
+        if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
         menu_loop_tty
+        if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
     else
         menu_loop_line
     fi

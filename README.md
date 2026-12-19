@@ -134,6 +134,12 @@ Do **not** run the script as root or with `sudo ./scripts/install-waydroid.sh`; 
   - `--no-anim` or `TERM=dumb`: static UI with no spinner/progress animation or cursor control.
   - Only pure Bash plus standard `tput`/ANSI escapes are used; `gum` is not required.
 
+### Alternate screen & install wizard
+
+On an interactive TTY the menu (`script.sh`) and the installer run full-screen in the terminal alternate buffer (like `htop`/`vim`): `lib/ui.sh` enters with `tput smcup` and always restores your original screen, scrollback, and cursor via its single `EXIT`/`INT`/`TERM` cleanup trap — including on errors and Ctrl+C. The alternate screen is skipped automatically with `--no-anim`, `NO_COLOR`, `--check-only`, `--json`, non-TTY stdin/stdout, or `WAYDROID_TOOLKIT_NO_ALT=1`. When the menu launches a tool it leaves the alternate screen first, pauses with “Press Enter to return to menu…”, then re-enters and redraws the same category/page.
+
+The installer’s interactive flow is a 4-page wizard: **Screen 1** system & compatibility checks (read-only, `[Enter] Next | [Q] Quit`), **Screen 2** image/action selection with one explicit confirmation gate, **Screen 3** execution (`[1/5]`–`[5/5]`, spinners, network + launch verification), and **Screen 4** completion summary with an option to jump straight into `scripts/play-register.sh`. `--check-only` keeps the original linear report; `--yes` skips the pauses.
+
 ### What the phases do
 
 1. **Packages** — shows the exact commands/repo details, then installs Waydroid (and on Ubuntu 26.04 adds the signed official APT key/source: `/etc/apt/keyrings/waydroid.gpg` and `/etc/apt/sources.list.d/waydroid.list`, verifying the key fingerprint).

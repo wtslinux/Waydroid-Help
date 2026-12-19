@@ -258,6 +258,8 @@ Image selection:
 Environment:
   NO_COLOR        Disable colors (animations still require a TTY).
   Non-TTY stdout  Automatically disables colors, animations, and spinners.
+  UI_NO_ALT_SCREEN=1 / WAYDROID_TOOLKIT_NO_ALT=1
+                  Disable the full-screen alternate-screen wizard.
 
 Exit codes: 0 success, 1 pre-flight/runtime failure, 2 usage error, 130 interrupted.
 EOF
@@ -1560,6 +1562,8 @@ query_android_id() {
 
 print_verify_failed_summary() {
     local stage="${1:-verification}"
+    # Leave the alternate screen first so this diagnostics box stays in scrollback.
+    if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
     printf '\n'
     box_top "Verification Failed" "v${SCRIPT_VERSION}"
     box_status_row "✖" "$C_RED" "Launch verification stopped at: ${stage}."
@@ -2386,6 +2390,118 @@ print_final_summary() {
     fi
 }
 
+
+# ---------------------------------------------------------------------------
+# Wizard (alternate-screen multi-page flow; install mode only)
+# ---------------------------------------------------------------------------
+
+wizard_enter() {
+    if declare -F ui_enter_alt_screen >/dev/null 2>&1; then
+        ui_enter_alt_screen
+    fi
+}
+
+wizard_leave() {
+    if declare -F ui_leave_alt_screen >/dev/null 2>&1; then
+        ui_leave_alt_screen
+    fi
+}
+
+wizard_header() {
+    # $1 = page title, $2 = subtitle (short, single line)
+    local title="$1" subtitle="${2:-}"
+    if declare -F ui_alt_active >/dev/null 2>&1 && ui_alt_active; then
+        ui_clear_screen
+    fi
+    printf '\n'
+    box_top "$title" ""
+    if [[ -n "$subtitle" ]]; then
+        box_row "$(fit_text "$subtitle" $(( UI_WIDTH - 4 )))"
+    fi
+    box_bottom
+}
+
+wizard_quit() {
+    wizard_leave
+    printf '\n  Exiting wizard; no further changes were made.\n'
+    exit 0
+}
+
+wizard_pause() {
+    # Pauses between wizard pages. Skipped for --yes/--check-only/non-TTY stdin.
+    # $1 = prompt text; Enter continues, Q quits (handled here).
+    local prompt="$1" key=""
+    if (( ASSUME_YES || CHECK_ONLY )); then
+        return 0
+    fi
+    if [[ ! -t 0 ]]; then
+        return 0
+    fi
+    printf '\n  %s' "$prompt"
+    IFS= read -rsn1 key || return 0
+    printf '\n'
+    if [[ "${key,,}" == "q" ]]; then
+        wizard_quit
+    fi
+    return 0
+}
+
+wizard_confirm_setup() {
+    # Screen 2 gate: one explicit confirmation approves the privileged phases
+    # that follow (per-phase confirm() then auto-proceeds via ASSUME_YES).
+    if (( ASSUME_YES )); then
+        log_info "--yes specified; setup confirmed automatically."
+        ASSUME_YES=1
+        return 0
+    fi
+    if [[ ! -t 0 ]]; then
+        return 0
+    fi
+    local key=""
+    printf '\n  [Enter] Confirm & continue  |  [Q] Quit: '
+    IFS= read -rsn1 key || return 0
+    printf '\n'
+    if [[ "${key,,}" == "q" ]]; then
+        wizard_quit
+    fi
+    ASSUME_YES=1
+    log_ok "Setup confirmed; privileged phases will run (each is already covered by this approval)."
+    return 0
+}
+
+wizard_completion_prompt() {
+    # Screen 4 footer prompt (after the summary, on the normal screen).
+    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
+        log_info "Next: register the Android ID above, then run: ${PLAY_CERT_CMD}"
+        if [[ -t 0 ]] && (( ! ASSUME_YES )); then
+            local key=""
+            printf '  [P] Run scripts/play-register.sh  |  [Enter/Q] Finish: '
+            IFS= read -rsn1 key || return 0
+            printf '\n'
+            if [[ "${key,,}" == "p" ]]; then
+                local pr="${TOOLKIT_ROOT}/scripts/play-register.sh"
+                if [[ -f "$pr" ]]; then
+                    local -a fwd=()
+                    (( NO_ANIM )) && fwd+=("--no-anim")
+                    log_step "Launching: scripts/play-register.sh"
+                    local rc=0
+                    bash "$pr" "${fwd[@]}" || rc=$?
+                    if (( rc == 0 )); then
+                        log_ok "Play registration helper finished."
+                    else
+                        log_warn "Play registration helper exited with code ${rc}."
+                    fi
+                else
+                    log_warn "scripts/play-register.sh not found at ${pr}."
+                fi
+            fi
+        fi
+    else
+        log_info "VANILLA selected: no Play certification step. Re-run with --system GAPPS if needed."
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -2458,40 +2574,37 @@ main() {
         TOTAL_STEPS=6
     fi
 
+    if (( CHECK_ONLY )); then
+        UI_NO_ALT_SCREEN=1
+        TOTAL_STEPS=5
+    fi
+
     ui_init
     init_results
     print_banner
 
-    # ---- Step 1 -----------------------------------------------------------
-    step_begin "Detecting system & session"
-    detect_distro
-    detect_display
-    detect_gpu
-
-    # ---- Step 2 -----------------------------------------------------------
-    step_begin "Checking kernel modules"
-    detect_kernel
-
-    # ---- Step 3 -----------------------------------------------------------
-    step_begin "Checking storage, systemd & network"
-    detect_disk
-    detect_systemd_and_state
-    detect_network
-    compute_totals
-    print_results_table
-    if (( FAILURES == 0 )); then
-        log_ok "Pre-flight: all blocking checks passed (${WARNINGS} warning(s))."
-    else
-        log_fail "Pre-flight: ${FAILURES} blocking check(s) failed, ${WARNINGS} warning(s)."
-    fi
-
-    if (( ! CHECK_ONLY && FAILURES > 0 )); then
-        print_blocked_summary
-        exit 1
-    fi
-
-    # ---- Check-only mode --------------------------------------------------
     if (( CHECK_ONLY )); then
+        # ---- Check-only flow (no alternate screen, no pauses) -------------
+        step_begin "Detecting system & session"
+        detect_distro
+        detect_display
+        detect_gpu
+
+        step_begin "Checking kernel modules"
+        detect_kernel
+
+        step_begin "Checking storage, systemd & network"
+        detect_disk
+        detect_systemd_and_state
+        detect_network
+        compute_totals
+        print_results_table
+        if (( FAILURES == 0 )); then
+            log_ok "Pre-flight: all blocking checks passed (${WARNINGS} warning(s))."
+        else
+            log_fail "Pre-flight: ${FAILURES} blocking check(s) failed, ${WARNINGS} warning(s)."
+        fi
+
         step_begin "Reviewing ${SYSTEM_TYPE} install plan"
         print_plan
 
@@ -2503,22 +2616,74 @@ main() {
         exit 0
     fi
 
-    # ---- Step 4 -----------------------------------------------------------
-    step_begin "Installing packages & configuring kernel modules"
+    TOTAL_STEPS=5
+    wizard_enter
+
+    # ---- Wizard Screen 1: system & compatibility check --------------------
+    wizard_header "Screen 1/4 - System & Compatibility Check" "Pre-flight checks are read-only; nothing is changed yet."
+    detect_distro
+    detect_display
+    detect_gpu
+    detect_kernel
+    detect_disk
+    detect_systemd_and_state
+    detect_network
+    compute_totals
+    print_results_table
+    local svc_state="unknown"
+    if (( HAS_SYSTEMD )) && service_is_active; then
+        svc_state="active"
+    elif (( HAS_SYSTEMD )); then
+        svc_state="inactive"
+    fi
+    log_info "Detected state: image=${CURRENT_IMAGE_TYPE} (selected ${SYSTEM_TYPE}) · package installed=${PKG_INSTALLED} · service=${svc_state}"
+    if (( FAILURES == 0 )); then
+        log_ok "Pre-flight: all blocking checks passed (${WARNINGS} warning(s))."
+    else
+        log_fail "Pre-flight: ${FAILURES} blocking check(s) failed, ${WARNINGS} warning(s)."
+    fi
+
+    if (( FAILURES > 0 )); then
+        wizard_leave
+        print_blocked_summary
+        exit 1
+    fi
+
+    wizard_pause "[Enter] Next page (Setup Options)  |  [Q] Quit"
+
+    # ---- Wizard Screen 2: image & action selection ------------------------
+    wizard_header "Screen 2/4 - Image & Action Selection" "Review the plan; confirm before anything is modified."
+    log_info "Detected image: ${CURRENT_IMAGE_TYPE} · selected image: ${SYSTEM_TYPE}"
+    if [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
+        log_info "GAPPS includes Google Apps / Play Store (fetched by Waydroid; nothing is bundled here)."
+    else
+        log_info "VANILLA is the minimal image without Google Apps."
+    fi
+    print_plan
+    wizard_confirm_setup
+
+    # ---- Wizard Screen 3: execution ---------------------------------------
+    wizard_header "Screen 3/4 - Execution" "Packages, modules, images, service, network and launch verification."
+    CURRENT_STEP=0
+    LAST_PROGRESS=0
+    TOTAL_STEPS=5
+    step_begin "Installing packages"
     phase_packages
+    step_begin "Configuring kernel & network modules"
     phase_kernel_config
     phase_network_repair
-
-    # ---- Step 5 -----------------------------------------------------------
-    step_begin "Initializing ${SYSTEM_TYPE} image & starting service"
+    step_begin "Initializing ${SYSTEM_TYPE} image"
     phase_init
+    step_begin "Starting container service"
     phase_service
-
-    # ---- Step 6 -----------------------------------------------------------
     step_begin "Verifying network & launching ${SYSTEM_TYPE} UI"
     phase_verify_launch
 
+    # ---- Wizard Screen 4: completion summary (normal screen) --------------
+    wizard_leave
+    wizard_header "Screen 4/4 - Completion Summary" "Final status, next steps, and Play certification."
     print_final_summary
+    wizard_completion_prompt
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

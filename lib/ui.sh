@@ -20,6 +20,15 @@
 #   SCRIPT_VERSION    shown in the banner/summary boxes
 #   SYSTEM_TYPE       "GAPPS" or "VANILLA" (shown in the banner when set)
 #   MODE_DESCRIPTION  subtitle shown in the banner summary box
+#   UI_NO_ALT_SCREEN=1  caller forces the alternate screen off (e.g. --check-only/--json)
+#   WAYDROID_TOOLKIT_NO_ALT=1  user override to disable the alternate screen globally
+#
+# Alternate screen: ui_enter_alt_screen()/ui_leave_alt_screen() run the TUI in
+# the terminal alternate buffer (like htop/vim). cleanup() (the single EXIT/
+# INT/TERM trap) always leaves it and restores the cursor, so scrollback and
+# the original screen survive exit, errors, and Ctrl+C. It is skipped
+# automatically with --no-anim, NO_COLOR, UI_NO_ALT_SCREEN=1, or non-TTY
+# stdin/stdout.
 #
 
 # Caller-provided values with safe defaults (do not clobber values set earlier).
@@ -28,6 +37,7 @@
 : "${ASSUME_YES:=0}"
 : "${SYSTEM_TYPE:=}"
 : "${MODE_DESCRIPTION:=}"
+: "${UI_NO_ALT_SCREEN:=0}"
 
 # UI state (initialized by ui_init; plain defaults keep early errors clean).
 INTERACTIVE=0
@@ -35,6 +45,9 @@ COLOR_ENABLED=0
 COLOR_256=0
 ANIM_ENABLED=0
 CURSOR_HIDDEN=0
+NO_COLOR_SET=0
+ALT_ENABLED=0
+ALT_ACTIVE=0
 TMP_DIR=""
 SPINNER_PID=""
 
@@ -72,8 +85,10 @@ BOOT_DISPLAY="No display"
 
 ui_init() {
     local no_color=0
+    NO_COLOR_SET=0
     if [[ -n "${NO_COLOR+x}" ]]; then
         no_color=1
+        NO_COLOR_SET=1
     fi
 
     INTERACTIVE=0
@@ -150,6 +165,17 @@ ui_init() {
     TABLE_DETAIL_W="$detail"
     UI_COLS="$cols"
 
+    # Alternate screen is opt-in per call site (ui_enter_alt_screen) but only
+    # ever enabled when it is safe: interactive TTY on stdin AND stdout, no
+    # --no-anim, no NO_COLOR, and not disabled by caller/user override.
+    ALT_ENABLED=0
+    ALT_ACTIVE=0
+    if (( INTERACTIVE )) && [[ -t 0 ]] && (( NO_ANIM == 0 && no_color == 0 )) \
+        && (( UI_NO_ALT_SCREEN == 0 )) \
+        && [[ -z "${WAYDROID_TOOLKIT_NO_ALT:-}" ]]; then
+        ALT_ENABLED=1
+    fi
+
     bootstrap_context
 }
 
@@ -203,6 +229,48 @@ cursor_show() {
         fi
         CURSOR_HIDDEN=0
     fi
+}
+
+# Named aliases (preferred API for new full-screen call sites).
+ui_cursor_hide() { cursor_hide; }
+ui_cursor_show() { cursor_show; }
+
+ui_enter_alt_screen() {
+    if (( ALT_ENABLED == 0 || ALT_ACTIVE == 1 )); then
+        return 0
+    fi
+    if command -v tput >/dev/null 2>&1; then
+        tput smcup 2>/dev/null || printf '\033[?1049h'
+    else
+        printf '\033[?1049h'
+    fi
+    ALT_ACTIVE=1
+    return 0
+}
+
+ui_leave_alt_screen() {
+    if (( ALT_ACTIVE == 0 )); then
+        return 0
+    fi
+    ALT_ACTIVE=0
+    cursor_show
+    if command -v tput >/dev/null 2>&1; then
+        tput rmcup 2>/dev/null || printf '\033[?1049l'
+    else
+        printf '\033[?1049l'
+    fi
+    return 0
+}
+
+ui_alt_active() {
+    (( ALT_ACTIVE == 1 ))
+}
+
+ui_clear_screen() {
+    if (( ALT_ACTIVE == 1 )) || (( ANIM_ENABLED && COLOR_ENABLED )); then
+        printf '\033[2J\033[H'
+    fi
+    return 0
 }
 
 repeat_char() {
@@ -275,6 +343,7 @@ stop_spinner() {
 
 cleanup() {
     stop_spinner
+    ui_leave_alt_screen || true
     cursor_show
     # Optional caller hook (e.g. stop a smoke-test session) defined by scripts
     # that source this library after setup. Guarded so failures never mask exit.
@@ -292,6 +361,7 @@ on_error() {
     local cmd="$2"
     trap - ERR
     stop_spinner
+    ui_leave_alt_screen || true
     cursor_show
     printf '\n  %s[FAIL]%s Unexpected error (exit %s) at line %s: %s\n' \
         "$C_RED" "$C_RESET" "$rc" "$line" "$cmd" >&2
@@ -302,12 +372,15 @@ on_error() {
 on_interrupt() {
     trap - INT TERM
     stop_spinner
+    ui_leave_alt_screen || true
     cursor_show
     printf '\n  %s[INTERRUPT]%s Interrupted by user; cleaning up temporary files...\n' \
         "$C_YELLOW" "$C_RESET" >&2
     exit 130
 }
 
+# Single trap registration for the whole toolkit: EXIT always restores the
+# original screen + cursor (via cleanup), INT/TERM route through on_interrupt.
 setup_traps() {
     trap cleanup EXIT
     trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
