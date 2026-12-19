@@ -1550,6 +1550,16 @@ restart_waydroid_container_service() {
     sudo systemctl restart "$SERVICE_NAME"
 }
 
+print_packaged_net_script_lines() {
+    # Print the exact packaged-script lines that decide the iptables backend,
+    # so an override (e.g. a hardcoded LXC_USE_NFT="false") is undeniable.
+    log_info "Packaged script lines (grep -nE 'LXC_USE_NFT|iptables-legacy' ${WAYDROID_NET_SCRIPT}):"
+    local line=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && log_info "  ${line}"
+    done < <(grep -nE 'LXC_USE_NFT|iptables-legacy' "$WAYDROID_NET_SCRIPT" 2>/dev/null || true)
+}
+
 offer_nft_dropin_retry() {
     # Legacy-table failure + working nft: offer the LXC_USE_NFT=true systemd
     # drop-in, restart the container service, and re-test waydroid-net.sh
@@ -1567,12 +1577,17 @@ offer_nft_dropin_retry() {
         log_info "'sudo nft list ruleset' did not succeed; the NFT drop-in retry is not applicable."
         return 1
     fi
+    local dropin_prompt=""
     if nft_dropin_is_set; then
-        log_info "Drop-in already sets LXC_USE_NFT=true: ${NFT_DROPIN_PATH}"
+        log_warn "Drop-in already sets LXC_USE_NFT=true (${NFT_DROPIN_PATH}), but waydroid-net.sh still used iptables-legacy:"
+        print_packaged_net_script_lines
+        log_info "The packaged script hardcodes LXC_USE_NFT=\"false\" and/or prefers the iptables-legacy binary, overriding the service Environment=. Restart + one re-test will confirm ground truth (a packaged-script upgrade may be required for the drop-in to take effect)."
+        dropin_prompt="Restart ${SERVICE_NAME} and re-test waydroid-net.sh once anyway?"
     else
         log_info "Detected: legacy iptables tables fail but nft works. ${NFT_DROPIN_PATH} does not set LXC_USE_NFT=true yet."
+        dropin_prompt="Create the LXC_USE_NFT=true drop-in, run systemctl daemon-reload && systemctl restart ${SERVICE_NAME}, and re-test waydroid-net.sh once?"
     fi
-    if ! confirm "Create/use the LXC_USE_NFT=true drop-in, run systemctl daemon-reload && systemctl restart ${SERVICE_NAME}, and re-test waydroid-net.sh once?"; then
+    if ! confirm "$dropin_prompt"; then
         log_warn "NFT drop-in retry declined; network remains unverified."
         return 1
     fi
@@ -1835,6 +1850,13 @@ print_verify_failed_summary() {
         box_row_wrapped "Note: default iptables may be nft while waydroid-net.sh uses iptables-legacy."
         box_row_wrapped "NFT drop-in: ${NFT_DROPIN_PATH} (Environment=LXC_USE_NFT=true)"
         box_row_wrapped "sudo systemctl daemon-reload && sudo systemctl restart ${SERVICE_NAME}"
+        if nft_dropin_is_set; then
+            local nline=""
+            box_row "Drop-in already set, but packaged script overrides it:"
+            while IFS= read -r nline; do
+                [[ -n "$nline" ]] && box_row_wrapped "$nline"
+            done < <(grep -nE 'LXC_USE_NFT|iptables-legacy' "$WAYDROID_NET_SCRIPT" 2>/dev/null || true)
+        fi
     fi
     box_row "Fix the issue above, then re-run:"
     box_row_wrapped "./scripts/${SCRIPT_NAME}"
