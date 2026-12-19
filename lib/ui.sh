@@ -522,7 +522,11 @@ banner_color() {
     fi
 }
 
-print_banner() {
+ui_play_banner_animation() {
+    # Plays the shared WAYDROID ASCII banner once. Animated color-wave when
+    # animations+colors are enabled (and the banner fits); otherwise a single
+    # static rendering. Safe to call on every entry point: callers that redraw
+    # (menus/wizards) should call this ONCE at startup, not per redraw.
     banner_lines
     local i=0 c=""
 
@@ -552,6 +556,10 @@ print_banner() {
             printf '  %s%s%s\n' "$c" "${BANNER_LINES[$i]}" "$C_RESET"
         done
     fi
+}
+
+print_banner() {
+    ui_play_banner_animation
 
     printf '\n'
     local image_desc=""

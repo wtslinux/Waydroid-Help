@@ -116,7 +116,8 @@ if (( UI_AVAILABLE == 0 )); then
         esac
     }
     box_top() {
-        local title="$1" right="${2:-}" dlen=$(( UI_WIDTH - 6 - ${#title} )) dashes=""
+        local title="$1" right="${2:-}" dashes=""
+        local dlen=$(( UI_WIDTH - 6 - ${#title} ))
         if [[ -n "$right" ]]; then dlen=$(( UI_WIDTH - 8 - ${#title} - ${#right} )); fi
         dashes="$(repeat_char '─' "$dlen")"
         if [[ -n "$right" ]]; then

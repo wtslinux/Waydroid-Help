@@ -100,7 +100,8 @@ if (( UI_AVAILABLE == 0 )); then
         esac
     }
     box_top() {
-        local title="$1" right="${2:-}" dlen=$(( UI_WIDTH - 6 - ${#title} )) dashes=""
+        local title="$1" right="${2:-}" dashes=""
+        local dlen=$(( UI_WIDTH - 6 - ${#title} ))
         if [[ -n "$right" ]]; then dlen=$(( UI_WIDTH - 8 - ${#title} - ${#right} )); fi
         dashes="$(repeat_char '─' "$dlen")"
         if [[ -n "$right" ]]; then
@@ -119,6 +120,32 @@ if (( UI_AVAILABLE == 0 )); then
     cleanup() { :; }
     on_interrupt() { trap - INT TERM; exit 130; }
     setup_traps() { trap cleanup EXIT; trap on_interrupt INT TERM; }
+    BANNER_LINES=(
+        '██╗    ██╗ █████╗ ██╗   ██╗██████╗ ██████╗  ██████╗ ██╗██████╗ '
+        '██║    ██║██╔══██╗╚██╗ ██╔╝██╔══██╗██╔══██╗██╔═══██╗██║██╔══██╗'
+        '██║ █╗ ██║███████║ ╚████╔╝ ██║  ██║██████╔╝██║   ██║██║██║  ██║'
+        '██║███╗██║██╔══██║  ╚██╔╝  ██║  ██║██╔══██╗██║   ██║██║██║  ██║'
+        '╚███╔███╔╝██║  ██║   ██║   ██████╔╝██║  ██║╚██████╔╝██║██████╔╝'
+        ' ╚══╝╚══╝ ╚═╝  ╚═╝   ╚═╝   ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝╚═════╝ '
+    )
+    ui_play_banner_animation() {
+        local i=0 f=0 frames=4
+        if (( ANIM_ENABLED && COLOR_ENABLED )); then
+            for (( f = 0; f < frames; f++ )); do
+                for (( i = 0; i < ${#BANNER_LINES[@]}; i++ )); do
+                    printf '  %s%s%s\n' "$C_CYAN" "${BANNER_LINES[$i]}" "$C_RESET"
+                done
+                if (( f < frames - 1 )); then
+                    printf '\033[%dA' "${#BANNER_LINES[@]}"
+                    sleep 0.04
+                fi
+            done
+        else
+            for (( i = 0; i < ${#BANNER_LINES[@]}; i++ )); do
+                printf '  %s\n' "${BANNER_LINES[$i]}"
+            done
+        fi
+    }
 fi
 
 # ---------------------------------------------------------------------------
@@ -166,7 +193,7 @@ Options:
   --check-only    Forward check-only mode to tools that support it
   -h, --help      Show this help and exit
 
-Keys: [1]-[9] run item · [C] categories · [A] all tools · [N]/[P] paging · [0] exit/back
+Keys: [1]-[9] run item · [C] categories · [A] all tools · [N]/[P] paging · [R] refresh · [0] exit/back
 Environment: NO_COLOR disables colors; non-TTY stdin/stdout uses a line prompt.
 Exit codes: 0 exit via menu, 1 usage/startup error, 2 usage error, 130 interrupted.
 EOF
@@ -386,6 +413,22 @@ is_tty_input() {
     [[ -t 0 && -t 1 ]]
 }
 
+play_intro_banner() {
+    # Played ONCE on entry (animated in TTY mode, static otherwise).
+    # Redraws (category/page switches, child returns) never replay it;
+    # use [R] to refresh the status strip on the current screen instead.
+    if declare -F ui_play_banner_animation >/dev/null 2>&1; then
+        ui_play_banner_animation
+    elif declare -F banner_lines >/dev/null 2>&1; then
+        banner_lines
+        local i=0
+        for (( i = 0; i < ${#BANNER_LINES[@]}; i++ )); do
+            printf '  %s\n' "${BANNER_LINES[$i]}"
+        done
+    fi
+    return 0
+}
+
 render_categories() {
     clear_screen
     render_status_strip
@@ -407,7 +450,7 @@ render_categories() {
         box_row "$(fit_text "$label" $(( UI_WIDTH - 4 )))"
     done
     box_divider
-    box_row "[A] All Tools   ·   [0] Back"
+    box_row "[A] All Tools  [R] Refresh  [0] Back"
     box_bottom
 }
 
@@ -459,9 +502,10 @@ render_menu() {
     fi
     box_divider
     if (( pages > 1 )); then
-        box_row "[C] Categories  [A] All Tools  [N] Next  [P] Prev  [0] Exit"
+        box_row "[C] Categories  [A] All Tools  [R] Refresh"
+        box_row "[N] Next  [P] Prev  [0] Exit"
     else
-        box_row "[C] Categories  [A] All Tools  [0] Exit"
+        box_row "[C] Categories  [A] All Tools  [R] Refresh  [0] Exit"
     fi
     box_bottom
 }
@@ -686,6 +730,9 @@ handle_key() {
                 VIEW_MODE="all"
                 CUR_PAGE=0
                 ;;
+            r)
+                detect_system_summary
+                ;;
             0|c|q)
                 VIEW_MODE="cat"
                 ;;
@@ -715,6 +762,9 @@ handle_key() {
             ;;
         n)
             next_page
+            ;;
+        r)
+            detect_system_summary
             ;;
         p)
             prev_page
@@ -836,9 +886,11 @@ main() {
     if is_tty_input; then
         # Full-screen menu shell; lib gates this off for --no-anim/NO_COLOR.
         if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+        play_intro_banner
         menu_loop_tty
         if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
     else
+        play_intro_banner
         menu_loop_line
     fi
 }
