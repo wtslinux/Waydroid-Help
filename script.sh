@@ -29,6 +29,14 @@
 # --no-anim is forwarded to every tool; --yes/--check-only are forwarded only
 # to tools that support them (installer: both; play-register: --check-only).
 #
+# The animated banner is played once on entry and stays as the persistent
+# top header of the full-screen (alternate-screen) menu: redraws clear and
+# repaint only the region below it (status strip + menu body) with a static
+# banner frame, never re-running the sleeping animation per keypress. When
+# the terminal is too short/narrow for the full frame, the layout falls back
+# to a compact one-line banner and a compact status strip (and smaller page
+# size only as a last resort) so the options stay on screen together.
+#
 
 set -Eeuo pipefail
 
@@ -165,6 +173,7 @@ ASSUME_YES=0
 NO_ANIM="${NO_ANIM:-0}"
 
 PAGE_SIZE=9
+PAGE_SIZE_MAX=9
 SERVICE_NAME="waydroid-container.service"
 WAYDROID_CFG="${WAYDROID_CFG:-/var/lib/waydroid/waydroid.cfg}"
 WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-/var/lib/waydroid/images}"
@@ -201,6 +210,17 @@ WP_BIN_OK=0
 WP_STATE=""        # not-installed | healthy | issues
 WP_ISSUES=()
 WP_SERVICE_STATE="unknown"
+
+# Persistent-frame layout state (populated by compute_*_frame_layout).
+FRAME_ROWS=24
+FRAME_COLS=80
+FRAME_BUDGET=23
+FRAME_HEADER_MODE="full"       # full | compact (desired for current frame)
+FRAME_STATUS_MODE="full"       # full | compact | line
+FRAME_HEADER_DRAWN=0           # 1 once the header is on the alt screen
+FRAME_HEADER_MODE_DRAWN=""     # mode actually drawn (full|compact|"")
+FRAME_HEADER_STALE=0           # 1 when transient output may have scrolled the alt screen
+declare -p BANNER_LINES >/dev/null 2>&1 || BANNER_LINES=()
 
 usage() {
     cat <<EOF
@@ -335,15 +355,32 @@ strip_row() {
 }
 
 render_status_strip() {
-    box_top "System" "v${SCRIPT_VERSION}"
-    strip_row "Distro" "$SYS_DISTRO"
-    strip_row "Kernel" "$SYS_KERNEL"
-    strip_row "GPU" "$SYS_GPU"
-    strip_row "Display" "$SYS_DISPLAY"
-    strip_row "Waydroid" "$SYS_WAYDROID"
-    strip_row "Image" "$SYS_IMAGE"
-    strip_row "Service" "${SERVICE_NAME} · ${SYS_SERVICE}"
-    box_bottom
+    case "${FRAME_STATUS_MODE:-full}" in
+        compact)
+            box_top "System" "v${SCRIPT_VERSION}"
+            box_row "$(fit_text "Distro: ${SYS_DISTRO} · Kernel: ${SYS_KERNEL}" $(( UI_WIDTH - 4 )))"
+            box_row "$(fit_text "GPU: ${SYS_GPU} · Display: ${SYS_DISPLAY}" $(( UI_WIDTH - 4 )))"
+            box_row "$(fit_text "Waydroid: ${SYS_WAYDROID} · Image: ${SYS_IMAGE} · Service: ${SYS_SERVICE}" $(( UI_WIDTH - 4 )))"
+            box_bottom
+            ;;
+        line)
+            local text="System: ${SYS_WAYDROID} · Image: ${SYS_IMAGE} · Service: ${SYS_SERVICE}"
+            local width=$(( FRAME_COLS - 4 ))
+            if (( width < 1 )); then width=1; fi
+            printf '  %s\n' "$(fit_text "$text" "$width")"
+            ;;
+        *)
+            box_top "System" "v${SCRIPT_VERSION}"
+            strip_row "Distro" "$SYS_DISTRO"
+            strip_row "Kernel" "$SYS_KERNEL"
+            strip_row "GPU" "$SYS_GPU"
+            strip_row "Display" "$SYS_DISPLAY"
+            strip_row "Waydroid" "$SYS_WAYDROID"
+            strip_row "Image" "$SYS_IMAGE"
+            strip_row "Service" "${SERVICE_NAME} · ${SYS_SERVICE}"
+            box_bottom
+            ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -422,11 +459,202 @@ item_tag() {
     fi
 }
 
-clear_screen() {
-    if declare -F ui_clear_screen >/dev/null 2>&1; then
-        ui_clear_screen
-    elif (( ANIM_ENABLED && COLOR_ENABLED )); then
-        printf '\033[2J\033[H'
+frame_repaint_enabled() {
+    # True only inside the alternate screen (animated TTY menu). Outside it
+    # (line mode, --no-anim/NO_COLOR, pipes) we never emit cursor movement.
+    declare -F ui_alt_active >/dev/null 2>&1 && ui_alt_active
+}
+
+menu_enter_alt_screen() {
+    if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+    # A freshly entered alt screen is blank: the next frame must draw the
+    # persistent header again (statically, without replaying animation).
+    FRAME_HEADER_DRAWN=0
+    FRAME_HEADER_MODE_DRAWN=""
+}
+
+menu_term_size() {
+    # Refresh FRAME_ROWS/FRAME_COLS (+ UI_WIDTH) from the terminal.
+    FRAME_ROWS=24
+    FRAME_COLS="${UI_COLS:-80}"
+    if [[ -t 1 ]]; then
+        local rows="" cols=""
+        rows="$(tput lines 2>/dev/null || true)"
+        cols="$(tput cols 2>/dev/null || true)"
+        if [[ "$rows" =~ ^[0-9]+$ ]] && (( rows >= 1 )); then
+            FRAME_ROWS="$rows"
+        fi
+        if [[ "$cols" =~ ^[0-9]+$ ]] && (( cols >= 1 )); then
+            FRAME_COLS="$cols"
+        fi
+    fi
+    # Optional overrides (tests / terminals where tput disagrees).
+    if [[ "${WAYDROID_MENU_ROWS:-}" =~ ^[0-9]+$ ]] && (( WAYDROID_MENU_ROWS >= 1 )); then
+        FRAME_ROWS="$WAYDROID_MENU_ROWS"
+    fi
+    if [[ "${WAYDROID_MENU_COLS:-}" =~ ^[0-9]+$ ]] && (( WAYDROID_MENU_COLS >= 1 )); then
+        FRAME_COLS="$WAYDROID_MENU_COLS"
+    fi
+    UI_COLS="$FRAME_COLS"
+    # Boxes are UI_WIDTH+2 visible chars; keep them inside the terminal.
+    if (( FRAME_COLS >= 70 )); then
+        UI_WIDTH=64
+    elif (( FRAME_COLS > 30 )); then
+        UI_WIDTH=$(( FRAME_COLS - 6 ))
+    else
+        UI_WIDTH=24
+    fi
+    FRAME_BUDGET=$(( FRAME_ROWS - 1 ))   # reserve 1 line for the prompt
+    if (( FRAME_BUDGET < 0 )); then FRAME_BUDGET=0; fi
+}
+
+banner_line_count() {
+    if declare -F banner_lines >/dev/null 2>&1; then
+        banner_lines
+    fi
+    printf '%s' "${#BANNER_LINES[@]}"
+}
+
+choose_frame_layout() {
+    # $1 = body lines (status strip and prompt excluded, banner excluded).
+    # Picks the richest header/status combination that fits FRAME_BUDGET:
+    # full banner + full status, then full banner + compact status, then
+    # compact banner + compact status, else compact banner + 1-line status.
+    local body="$1" banner_n=6 full_ok=0
+    banner_n="$(banner_line_count)"
+    if [[ "$banner_n" =~ ^[0-9]+$ ]] && (( banner_n >= 1 )); then
+        :
+    else
+        banner_n=6
+    fi
+    if (( FRAME_COLS >= 68 )); then
+        full_ok=1
+    fi
+    FRAME_HEADER_MODE="compact"
+    FRAME_STATUS_MODE="line"
+    if (( full_ok && banner_n + 9 + body <= FRAME_BUDGET )); then
+        FRAME_HEADER_MODE="full"
+        FRAME_STATUS_MODE="full"
+    elif (( full_ok && banner_n + 5 + body <= FRAME_BUDGET )); then
+        FRAME_HEADER_MODE="full"
+        FRAME_STATUS_MODE="compact"
+    elif (( 1 + 5 + body <= FRAME_BUDGET )); then
+        FRAME_HEADER_MODE="compact"
+        FRAME_STATUS_MODE="compact"
+    fi
+}
+
+frame_fits() {
+    # $1 = body lines. True when header+status+body fit the budget.
+    local header=1 status=1
+    case "${FRAME_HEADER_MODE:-compact}" in
+        full) header="$(banner_line_count)" ;;
+        *)    header=1 ;;
+    esac
+    case "${FRAME_STATUS_MODE:-line}" in
+        full)    status=9 ;;
+        compact) status=5 ;;
+        *)       status=1 ;;
+    esac
+    (( header + status + $1 <= FRAME_BUDGET ))
+}
+
+compute_menu_frame_layout() {
+    # TTY only: pick PAGE_SIZE + header/status modes so the whole frame
+    # (banner + status + menu + prompt) fits the terminal height, shrinking
+    # the page size only as a last resort. Assumes CURRENT_ITEMS populated.
+    is_tty_input || return 0
+    menu_term_size
+    PAGE_SIZE="$PAGE_SIZE_MAX"
+    local total="${#CURRENT_ITEMS[@]}" pages=1 footer=1 visible=0 body=0
+    local guard=0
+    while (( guard < 12 )); do
+        guard=$(( guard + 1 ))
+        pages="$(total_pages "$total")"
+        footer=1
+        if (( pages > 1 )); then
+            footer=2
+        fi
+        visible="$PAGE_SIZE"
+        if (( visible > total )); then
+            visible="$total"
+        fi
+        if (( total == 0 )); then
+            visible=1
+        fi
+        body=$(( 1 + 1 + visible + 1 + footer + 1 ))
+        choose_frame_layout "$body"
+        if frame_fits "$body"; then
+            break
+        fi
+        if (( PAGE_SIZE <= 1 )); then
+            break
+        fi
+        PAGE_SIZE=$(( PAGE_SIZE - 1 ))
+    done
+    pages="$(total_pages "$total")"
+    if (( CUR_PAGE >= pages )); then
+        CUR_PAGE=$(( pages - 1 ))
+    fi
+    if (( CUR_PAGE < 0 )); then
+        CUR_PAGE=0
+    fi
+}
+
+compute_categories_frame_layout() {
+    # TTY only: same fit logic for the category-list body (4 rows).
+    is_tty_input || return 0
+    menu_term_size
+    choose_frame_layout $(( ${#CATEGORIES[@]} + 5 ))
+}
+
+render_banner_frame() {
+    # Static banner header (no animation, no sleeps): full frame when it
+    # fits the width, else a compact one-liner.
+    local mode="${1:-${FRAME_HEADER_MODE:-full}}"
+    if [[ "$mode" == "compact" ]] || (( FRAME_COLS < 68 )); then
+        local width=$(( FRAME_COLS - 2 ))
+        if (( width < 1 )); then width=1; fi
+        printf '  %s%s%s\n' "$C_CYAN" \
+            "$(fit_text "████████ WAYDROID TOOLKIT ████████" "$width")" "$C_RESET"
+        return 0
+    fi
+    if declare -F banner_lines >/dev/null 2>&1; then
+        banner_lines
+    fi
+    local i=0 c=""
+    for (( i = 0; i < ${#BANNER_LINES[@]}; i++ )); do
+        c=""
+        if (( COLOR_ENABLED )) && declare -F banner_color >/dev/null 2>&1; then
+            c="$(banner_color "$i" 0)"
+        fi
+        printf '  %s%s%s\n' "$c" "${BANNER_LINES[$i]}" "$C_RESET"
+    done
+}
+
+frame_begin() {
+    # Start a menu frame. In alt-screen mode the persistent banner header is
+    # left untouched when its mode is unchanged: we only move to the first
+    # body row and clear below it, then the caller repaints status+body.
+    # When the header mode changes (resize) or the alt screen was just
+    # (re-)entered, clear from the top and redraw the static header frame.
+    frame_repaint_enabled || return 0
+    if [[ "${FRAME_HEADER_MODE:-compact}" == "full" ]] && (( FRAME_COLS < 68 )); then
+        FRAME_HEADER_MODE="compact"
+    fi
+    local header_lines=1
+    if [[ "${FRAME_HEADER_MODE:-compact}" == "full" ]]; then
+        header_lines="$(banner_line_count)"
+    fi
+    local stale="$FRAME_HEADER_STALE"
+    FRAME_HEADER_STALE=0
+    if (( ! FRAME_HEADER_DRAWN || stale )) || [[ "$FRAME_HEADER_MODE_DRAWN" != "$FRAME_HEADER_MODE" ]]; then
+        printf '\033[H\033[J'
+        render_banner_frame "$FRAME_HEADER_MODE"
+        FRAME_HEADER_DRAWN=1
+        FRAME_HEADER_MODE_DRAWN="$FRAME_HEADER_MODE"
+    else
+        printf '\033[%d;1H\033[J' $(( header_lines + 1 ))
     fi
 }
 
@@ -436,8 +664,34 @@ is_tty_input() {
 
 play_intro_banner() {
     # Played ONCE on entry (animated in TTY mode, static otherwise).
-    # Redraws (category/page switches, child returns) never replay it;
-    # use [R] to refresh the status strip on the current screen instead.
+    # Redraws (category/page switches, child returns) never replay it:
+    # frame_begin() keeps this header and repaints only below it (or redraws
+    # a static frame after a resize / alt-screen re-entry).
+    if frame_repaint_enabled; then
+        if [[ "${FRAME_HEADER_MODE:-full}" == "compact" ]]; then
+            # Too short/narrow for the full banner: the first frame draws
+            # the compact header instead (no tall animation to scroll off).
+            return 0
+        fi
+        if declare -F ui_play_banner_animation >/dev/null 2>&1; then
+            ui_play_banner_animation
+        elif declare -F banner_lines >/dev/null 2>&1; then
+            banner_lines
+            local i=0
+            for (( i = 0; i < ${#BANNER_LINES[@]}; i++ )); do
+                printf '  %s\n' "${BANNER_LINES[$i]}"
+            done
+        fi
+        FRAME_HEADER_DRAWN=1
+        FRAME_HEADER_MODE_DRAWN="full"
+        return 0
+    fi
+    if is_tty_input && [[ "${FRAME_HEADER_MODE:-full}" == "compact" ]]; then
+        # Non-alt TTY (--no-anim/NO_COLOR): header printed once, compact
+        # when the terminal cannot fit the full frame.
+        render_banner_frame "compact"
+        return 0
+    fi
     if declare -F ui_play_banner_animation >/dev/null 2>&1; then
         ui_play_banner_animation
     elif declare -F banner_lines >/dev/null 2>&1; then
@@ -451,7 +705,8 @@ play_intro_banner() {
 }
 
 render_categories() {
-    clear_screen
+    if is_tty_input; then compute_categories_frame_layout; fi
+    frame_begin
     render_status_strip
     printf '\n'
     box_top "Categories" ""
@@ -476,9 +731,10 @@ render_categories() {
 }
 
 render_menu() {
-    clear_screen
-    render_status_strip
     current_items
+    if is_tty_input; then compute_menu_frame_layout; fi
+    frame_begin
+    render_status_strip
     local total="${#CURRENT_ITEMS[@]}"
     local pages=""
     pages="$(total_pages "$total")"
@@ -503,6 +759,8 @@ render_menu() {
     fi
     box_top "$title" ""
 
+    local label_w=$(( UI_WIDTH - 19 ))
+    if (( label_w < 8 )); then label_w=8; fi
     local idx=0 row_num=0
     for (( idx = start; idx < end; idx++ )); do
         local label="" path="" kind="" cat=""
@@ -515,7 +773,7 @@ render_menu() {
         fi
         printf '  %s│%s [%d] %s %s %s│%s\n' \
             "$C_BORDER" "$C_RESET" "$row_num" \
-            "$(pad_text "$(fit_text "$shown_label" 45)" 45)" \
+            "$(pad_text "$(fit_text "$shown_label" "$label_w")" "$label_w")" \
             "$tag" "$C_BORDER" "$C_RESET"
     done
     if (( total == 0 )); then
@@ -1035,7 +1293,7 @@ run_selected() {
                     log_warn "Install & Repair finished with issues (exit ${rc})."
                 fi
                 pause_return
-                if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+                menu_enter_alt_screen
                 detect_system_summary
                 ;;
             redetect)
@@ -1050,7 +1308,7 @@ run_selected() {
                     log_warn "Health check reported problems (exit ${rc})."
                 fi
                 pause_return
-                if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+                menu_enter_alt_screen
                 detect_system_summary
                 ;;
             diagnostics)
@@ -1061,7 +1319,7 @@ run_selected() {
                     log_warn "Diagnostics finished with issues (exit ${rc})."
                 fi
                 pause_return
-                if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+                menu_enter_alt_screen
                 detect_system_summary
                 ;;
         esac
@@ -1070,6 +1328,7 @@ run_selected() {
 
     local abs="${TOOLKIT_ROOT}/${path}"
     if [[ ! -f "$abs" ]]; then
+        FRAME_HEADER_STALE=1
         printf '\n'
         log_warn "'${label}' is not available yet (${path} is planned; coming soon)."
         log_info "Pick another tool, or check the repository for updates."
@@ -1086,7 +1345,7 @@ run_selected() {
     launch_tool "$label" "$path" "${FWD_ARGS[@]}" || true
     pause_return
     detect_system_summary
-    if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+    menu_enter_alt_screen
     return 0
 }
 
@@ -1134,6 +1393,7 @@ handle_key() {
                 VIEW_MODE="cat"
                 ;;
             *)
+                FRAME_HEADER_STALE=1
                 log_warn "Unknown key '${key}'. Use 1-4, A, or 0."
                 pause_return
                 ;;
@@ -1172,6 +1432,7 @@ handle_key() {
             if (( idx < ${#CURRENT_ITEMS[@]} )); then
                 run_selected "$idx"
             else
+                FRAME_HEADER_STALE=1
                 log_warn "No item [${key}] on this page."
                 pause_return
             fi
@@ -1179,6 +1440,7 @@ handle_key() {
         "")
             ;;
         *)
+            FRAME_HEADER_STALE=1
             log_warn "Unknown key '${key}'. Use 1-9, C, A, N/P, or 0."
             pause_return
             ;;
@@ -1282,7 +1544,11 @@ main() {
 
     if is_tty_input; then
         # Full-screen menu shell; lib gates this off for --no-anim/NO_COLOR.
-        if declare -F ui_enter_alt_screen >/dev/null 2>&1; then ui_enter_alt_screen; fi
+        # Size the persistent frame (banner/status/page) before the intro so
+        # a short/narrow terminal gets the compact header from the start.
+        current_items
+        compute_menu_frame_layout
+        menu_enter_alt_screen
         play_intro_banner
         menu_loop_tty
         if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
