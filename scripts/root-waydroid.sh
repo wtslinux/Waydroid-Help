@@ -599,7 +599,14 @@ cmd_magisk_run() {
         return 1
     fi
     if [[ -f "${STATE_DIR}/installed.manifest" ]]; then
-        printf 'A toolkit root install is already recorded. Use --restore first to remove it.\n'; return 1
+        printf 'A toolkit root install is already recorded (possibly an older overlay).\n'
+        if (( DRY_RUN )); then
+            printf '[DRY-RUN] would restore the clean state first, then install again.\n'
+        else
+            confirm "Update it? This restores the clean state first (one restart), then installs again." || return 2
+            cmd_restore || { printf 'Restoring the clean state failed; not reinstalling.\n'; return 1; }
+            if [[ -f "${STATE_DIR}/installed.manifest" ]]; then printf 'Old install record still present; run --restore and retry.\n'; return 1; fi
+        fi
     fi
     if [[ -n "$OPT_FILE" ]]; then src="local file ${OPT_FILE}"; url=""
     else url="${OPT_URL:-$MAGISK_DEFAULT_URL}"; src="$url"; fi
