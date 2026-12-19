@@ -88,6 +88,7 @@ EOF
 CHECK_ONLY=0
 ASSUME_YES=0
 SKIP_INIT=0
+SKIP_NET_CHECK=0
 NO_ANIM=0
 
 FAILURES=0
@@ -148,6 +149,8 @@ IPTABLES_BACKEND="unknown"
 IPTABLES_SCRIPT_BACKEND="unknown"
 DNSMASQ_BIN=""
 NET_PORT_CONFLICT=""
+NET_FAILURE_REASON=""
+NET_FAILURE_KIND=""
 
 # Pre-flight result rows (key -> status/detail) displayed in the summary table.
 declare -A RESULT_STATUS=()
@@ -228,6 +231,9 @@ Options:
   --check-only    Run compatibility checks and print the plan; make no changes
   --yes, -y       Answer yes to all confirmation prompts (non-interactive)
   --skip-init     Skip downloading/initializing official Waydroid images
+  --skip-net-check
+                  Explicit opt-in only: skip the waydroid-net.sh network probe
+                  (manual network verification required; never automatic)
   --no-anim       Disable animations, spinners, and cursor control (static UI)
   -h, --help      Show this help and exit
 
@@ -239,7 +245,8 @@ Without --yes, the script asks for confirmation before:
   4. enabling/starting ${SERVICE_NAME}
   5. loading nf_tables/ip_tables/iptable_nat kernel modules when waydroid-net needs them
   6. probing the Waydroid network (waydroid-net.sh) and smoke-launching the
-     Waydroid UI to verify it actually starts (session is stopped afterwards)
+     Waydroid UI to verify it actually starts (session is stopped afterwards);
+     the network probe is skipped ONLY with the explicit --skip-net-check opt-in
 
 The installer is not marked complete until the container service is active, the
 network probe above succeeds, and a 'waydroid show-full-ui' smoke check reaches a
@@ -1291,6 +1298,9 @@ detect_network() {
     if iptables_needs_nft_switch; then
         log_warn "Network: iptables is (legacy) but /usr/sbin/iptables-nft exists; the installer can switch alternatives to nft during repair."
     fi
+    if [[ "$IPTABLES_BACKEND" == "nft" && "$IPTABLES_SCRIPT_BACKEND" == "iptables-legacy" ]]; then
+        log_warn "Network: default iptables is (nf_tables), but waydroid-net.sh will use iptables-legacy; on kernel 7.x that can fail with 'can't initialize iptables table'."
+    fi
     if [[ -n "$DNSMASQ_BIN" ]]; then
         log_info "Network: dnsmasq found at ${DNSMASQ_BIN}."
     else
@@ -1458,7 +1468,43 @@ capture_service_diagnostics() {
 
 waydroid_net_reset() {
     sudo "$WAYDROID_NET_SCRIPT" stop >/dev/null 2>&1 || true
-    sudo "$WAYDROID_NET_SCRIPT" start
+    if ! ensure_tmp_dir; then
+        sudo "$WAYDROID_NET_SCRIPT" start
+        return $?
+    fi
+    local out="" rc=0
+    out="$(mktemp "${TMP_DIR}/net-reset.XXXXXX")" || { sudo "$WAYDROID_NET_SCRIPT" start; return $?; }
+    sudo "$WAYDROID_NET_SCRIPT" start >"$out" 2>&1 || rc=$?
+    cat "$out" 2>/dev/null || true
+    # Exit 0 is not success when the legacy-table error was printed.
+    if (( rc == 0 )) && grep -Eq "$LEGACY_TABLE_PATTERN" "$out" 2>/dev/null; then
+        detect_legacy_table_error "$out" || true
+        rc=1
+    fi
+    rm -f -- "$out" 2>/dev/null || true
+    return "$rc"
+}
+
+LEGACY_TABLE_PATTERN="iptables.*\\(legacy\\): can't initialize iptables table"
+
+detect_legacy_table_error() {
+    # Sets NET_FAILURE_REASON/KIND when a log contains the legacy-table error.
+    local file="$1" line=""
+    [[ -f "$file" ]] || return 1
+    line="$(grep -m1 -E "$LEGACY_TABLE_PATTERN" "$file" 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 1
+    NET_FAILURE_REASON="${line%$'\r'}"
+    NET_FAILURE_KIND="legacy-table"
+    return 0
+}
+
+box_row_wrapped() {
+    # Like box_row but wraps instead of truncating: long exact commands and
+    # error reasons stay complete (no ellipsis) inside the box.
+    local text="$1" line=""
+    while IFS= read -r line; do
+        box_row "$line"
+    done < <(wrap_text "$text" $(( UI_WIDTH - 4 )))
 }
 
 probe_waydroid_network() {
@@ -1476,10 +1522,18 @@ probe_waydroid_network() {
     local exact_cmd="sudo ${WAYDROID_NET_SCRIPT} start"
 
     ensure_sudo
-    if sudo "$WAYDROID_NET_SCRIPT" start >"$probe_log" 2>&1; then
+    local probe_rc=0
+    sudo "$WAYDROID_NET_SCRIPT" start >"$probe_log" 2>&1 || probe_rc=$?
+    # A 0 exit is not enough: some builds print legacy-table errors yet exit 0.
+    # Detect the exact root cause even when `iptables --version` is (nf_tables),
+    # because waydroid-net.sh may invoke iptables-legacy directly.
+    if (( probe_rc == 0 )) && ! grep -Eq "$LEGACY_TABLE_PATTERN" "$probe_log" 2>/dev/null; then
         NETWORK_READY=1
         log_ok "Waydroid network probe passed (${exact_cmd})."
         return 0
+    fi
+    if (( probe_rc == 0 )); then
+        log_warn "waydroid-net.sh exited 0 but printed a legacy iptables table error; treating the network as DOWN."
     fi
 
     log_fail "Waydroid network probe failed. Exact failing command: ${exact_cmd}"
@@ -1487,6 +1541,10 @@ probe_waydroid_network() {
     capture_service_diagnostics "$diag_log"
     printf '  Captured: journalctl -u %s -n 50 --no-pager (+ waydroid.log tail)\n' "$SERVICE_NAME" >&2
     print_captured_log "$diag_log" 1
+    detect_legacy_table_error "$probe_log" || detect_legacy_table_error "$diag_log" || true
+    if [[ "$NET_FAILURE_KIND" == "legacy-table" ]]; then
+        log_fail "Root cause: ${NET_FAILURE_REASON}"
+    fi
 
     log_info "Retrying with a safe network reset: sudo ${WAYDROID_NET_SCRIPT} stop, then ${exact_cmd} ..."
     if run_with_spinner "Resetting Waydroid network (waydroid-net.sh stop -> start)" waydroid_net_reset; then
@@ -1496,6 +1554,12 @@ probe_waydroid_network() {
     fi
 
     log_fail "Waydroid network is still down. Exact failing command: ${exact_cmd}"
+    if [[ "$NET_FAILURE_KIND" == "legacy-table" ]]; then
+        log_warn "Root cause: ${NET_FAILURE_REASON}"
+        log_info "Note: 'iptables --version' may report (nf_tables), but waydroid-net.sh invokes iptables-legacy directly; on kernel 7.x legacy tables may be unavailable. Check the packaged script version and rules:"
+        log_info "  grep -n iptables ${WAYDROID_NET_SCRIPT}"
+        log_info "  sudo nft list ruleset"
+    fi
     network_modules_plan
     if (( ${#NET_MODULES_TO_LOAD[@]} > 0 )); then
         local mod=""
@@ -1515,6 +1579,8 @@ probe_waydroid_network() {
     log_info "  2. Ensure dnsmasq is installed and free the 192.168.240.1:53/67 ports if another DNS service conflicts."
     log_info "  3. Inspect: journalctl -u ${SERVICE_NAME} -n 50 --no-pager ; systemctl status ${SERVICE_NAME}"
     log_info "  4. Retry manually: sudo ${WAYDROID_NET_SCRIPT} stop; ${exact_cmd}"
+    log_info "  5. Check packaged script/rules: grep -n iptables ${WAYDROID_NET_SCRIPT} ; sudo nft list ruleset"
+    log_info "  6. Manual-network mode is opt-in only: re-run with --skip-net-check to skip this probe and verify networking yourself."
     return 1
 }
 
@@ -1632,16 +1698,33 @@ print_verify_failed_summary() {
     if declare -F ui_leave_alt_screen >/dev/null 2>&1; then ui_leave_alt_screen; fi
     printf '\n'
     box_top "Verification Failed" "v${SCRIPT_VERSION}"
-    box_status_row "✖" "$C_RED" "Launch verification stopped at: ${stage}."
+    box_status_row "✖" "$C_RED" "Stopped at: ${stage}."
     box_divider
     box_row "Installation is NOT marked complete."
+    if [[ -n "${NET_FAILURE_REASON:-}" ]]; then
+        box_divider
+        box_row "Root cause (exact):"
+        box_row_wrapped "${NET_FAILURE_REASON}"
+    fi
+    box_divider
+    box_row "Exact failing command:"
+    box_row_wrapped "sudo ${WAYDROID_NET_SCRIPT} start"
     box_row "Exact diagnostics:"
-    box_row "    journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
-    box_row "    sudo ${WAYDROID_NET_SCRIPT} stop"
-    box_row "    sudo ${WAYDROID_NET_SCRIPT} start"
-    box_row "    systemctl status ${SERVICE_NAME}"
+    box_row_wrapped "journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+    box_row_wrapped "sudo ${WAYDROID_NET_SCRIPT} stop"
+    box_row_wrapped "sudo ${WAYDROID_NET_SCRIPT} start"
+    box_row_wrapped "systemctl status ${SERVICE_NAME}"
+    if [[ "${NET_FAILURE_KIND:-}" == "legacy-table" ]]; then
+        box_row "Check packaged script version:"
+        box_row_wrapped "grep -n iptables ${WAYDROID_NET_SCRIPT}"
+        box_row_wrapped "sudo nft list ruleset"
+        box_row_wrapped "Note: default iptables may be nft while waydroid-net.sh uses iptables-legacy."
+    fi
     box_row "Fix the issue above, then re-run:"
-    box_row "    ./scripts/${SCRIPT_NAME}"
+    box_row_wrapped "./scripts/${SCRIPT_NAME}"
+    if (( ! SKIP_NET_CHECK )); then
+        box_row_wrapped "Manual-network opt-in only: re-run with --skip-net-check to skip the probe and verify networking yourself."
+    fi
     box_bottom
 }
 
@@ -1678,10 +1761,16 @@ phase_verify_launch() {
         return 0
     fi
 
-    ensure_sudo
-    if ! probe_waydroid_network; then
-        print_verify_failed_summary "network probe (waydroid-net.sh start)"
-        exit 1
+    if (( SKIP_NET_CHECK )); then
+        log_warn "EXPLICIT OPT-IN: --skip-net-check was passed by the user; skipping the waydroid-net.sh network probe. Networking will NOT be verified by this installer."
+        log_info "Verify networking manually: sudo ${WAYDROID_NET_SCRIPT} start ; sudo nft list ruleset ; journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+        NETWORK_READY=0
+    else
+        ensure_sudo
+        if ! probe_waydroid_network; then
+            print_verify_failed_summary "network probe (waydroid-net.sh start)"
+            exit 1
+        fi
     fi
 
     if ! run_with_spinner "Smoke-launching Waydroid UI (waydroid show-full-ui)" start_smoke_session; then
@@ -1856,7 +1945,9 @@ print_plan() {
     plan_line "Network" "$network_text"
 
     local verify_text=""
-    if (( SKIP_INIT )); then
+    if (( SKIP_NET_CHECK )); then
+        verify_text="network probe SKIPPED via explicit --skip-net-check opt-in (manual verification required), smoke-launch waydroid show-full-ui until RUNNING"
+    elif (( SKIP_INIT )); then
         verify_text="deferred (--skip-init)"
     elif [[ "$SYSTEM_TYPE" == "GAPPS" ]]; then
         verify_text="probe waydroid-net.sh start (stop -> start retry on failure), smoke-launch waydroid show-full-ui until RUNNING, query android_id for Play certification"
@@ -2584,6 +2675,7 @@ main() {
             --check-only) CHECK_ONLY=1 ;;
             --yes|-y)     ASSUME_YES=1 ;;
             --skip-init)  SKIP_INIT=1 ;;
+            --skip-net-check) SKIP_NET_CHECK=1 ;;
             --no-anim)    NO_ANIM=1 ;;
             --force-reinit) FORCE_REINIT=1 ;;
             --system)
