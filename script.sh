@@ -61,6 +61,11 @@ if (( UI_AVAILABLE == 0 )); then
     TOTAL_STEPS=5
 
     ui_init() {
+        # Ensure UTF-8 so box characters are handled per-character, not per-byte.
+        case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+            *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) : ;;
+            *) locale -a 2>/dev/null | grep -qiE '^C\.utf-?8$' && export LC_ALL=C.UTF-8 || true ;;
+        esac
         if [[ -t 1 && "${TERM:-dumb}" != "dumb" && -z "${NO_COLOR+x}" ]]; then
             COLOR_ENABLED=1
             C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_RED=$'\033[1;31m'

@@ -1202,6 +1202,63 @@ iptables_backend_probe() {
     fi
 }
 
+iptables_needs_nft_switch() {
+    # True when the default iptables backend is legacy but the nft binary is
+    # available to switch to (modern Ubuntu kernels often lack legacy tables).
+    if [[ "$IPTABLES_BACKEND" != "legacy" ]]; then
+        return 1
+    fi
+    if [[ -x /usr/sbin/iptables-nft ]] || command -v iptables-nft >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+run_nft_alternatives_switch() {
+    # Runs both alternatives switches whose nft entry is registered.
+    # Designed for run_with_spinner (output captured, printed on failure).
+    local failed=0
+    if [[ -x /usr/sbin/iptables-nft ]] \
+        && update-alternatives --display iptables 2>/dev/null | grep -Fq '/usr/sbin/iptables-nft'; then
+        sudo update-alternatives --set iptables /usr/sbin/iptables-nft || failed=1
+    else
+        printf 'iptables-nft alternatives entry not found; skipping iptables switch.\n'
+    fi
+    if [[ -x /usr/sbin/ip6tables-nft ]] \
+        && update-alternatives --display ip6tables 2>/dev/null | grep -Fq '/usr/sbin/ip6tables-nft'; then
+        sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft || failed=1
+    else
+        printf 'ip6tables-nft alternatives entry not found; skipping ip6tables switch.\n'
+    fi
+    return "$failed"
+}
+
+offer_nft_alternatives_switch() {
+    iptables_backend_probe
+    if ! iptables_needs_nft_switch; then
+        return 0
+    fi
+    log_warn "iptables defaults to (legacy) while /usr/sbin/iptables-nft is available; on modern kernels this makes waydroid-net.sh fail with 'Table does not exist'."
+    log_info "Switching the iptables/ip6tables alternatives to nft fixes the default backend (legacy kernel modules are still loaded during repair when needed)."
+    if ! command -v update-alternatives >/dev/null 2>&1; then
+        log_warn "update-alternatives not found; switch manually with: sudo update-alternatives --set iptables /usr/sbin/iptables-nft && sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft"
+        return 0
+    fi
+    if ! confirm "Switch iptables/ip6tables alternatives to nft now?"; then
+        log_warn "Keeping the legacy iptables backend selection; continuing with module loading."
+        return 0
+    fi
+    ensure_sudo
+    if ! run_with_spinner "Switching iptables alternatives to nft" run_nft_alternatives_switch; then
+        log_warn "Alternatives switch did not fully succeed; continuing (legacy modules will still be loaded)."
+        log_info "Manual fix: sudo update-alternatives --set iptables /usr/sbin/iptables-nft && sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-nft"
+        return 0
+    fi
+    iptables_backend_probe
+    log_ok "iptables backend after switch: ${IPTABLES_BACKEND} (waydroid-net.sh will use ${IPTABLES_SCRIPT_BACKEND})."
+    return 0
+}
+
 detect_network() {
     network_modules_plan
     iptables_backend_probe
@@ -1231,6 +1288,9 @@ detect_network() {
 
     local status="PASS" detail=""
     log_info "Network: iptables backend=${IPTABLES_BACKEND} · waydroid-net.sh will use ${IPTABLES_SCRIPT_BACKEND}."
+    if iptables_needs_nft_switch; then
+        log_warn "Network: iptables is (legacy) but /usr/sbin/iptables-nft exists; the installer can switch alternatives to nft during repair."
+    fi
     if [[ -n "$DNSMASQ_BIN" ]]; then
         log_info "Network: dnsmasq found at ${DNSMASQ_BIN}."
     else
@@ -1267,6 +1327,11 @@ detect_network() {
     if [[ -n "$NET_PORT_CONFLICT" && "$status" == "PASS" ]]; then
         status="WARN"
         detail+=" · port conflict?"
+    fi
+
+    if iptables_needs_nft_switch && [[ "$status" == "PASS" ]]; then
+        status="WARN"
+        detail+=" · legacy (nft switch avail)"
     fi
 
     set_result "Network" "$status" "$detail"
@@ -1315,6 +1380,7 @@ phase_network_repair() {
     log_step "Repairing Waydroid network prerequisites"
     iptables_backend_probe
     log_info "iptables backend: ${IPTABLES_BACKEND} · waydroid-net.sh will use ${IPTABLES_SCRIPT_BACKEND}."
+    offer_nft_alternatives_switch
 
     if ! command -v dnsmasq >/dev/null 2>&1; then
         log_fail "dnsmasq is required by waydroid-net.sh for DHCP/DNS on ${WAYDROID_BRIDGE} but was not found."
@@ -1782,6 +1848,10 @@ print_plan() {
     fi
     if [[ -n "${NET_PORT_CONFLICT:-}" ]]; then
         network_text+="; port note: ${NET_PORT_CONFLICT}"
+    fi
+    iptables_backend_probe
+    if iptables_needs_nft_switch; then
+        network_text+="; offer nft alternatives switch (iptables/ip6tables)"
     fi
     plan_line "Network" "$network_text"
 

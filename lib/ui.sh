@@ -83,7 +83,34 @@ BOOT_DISPLAY="No display"
 # Low-level UI helpers: colors, cursor, text
 # ---------------------------------------------------------------------------
 
+ui_is_utf8_locale() {
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ui_ensure_utf8_locale() {
+    # Box-drawing/block characters (█ ╭ ─ │ ✔ ✖) must never be sliced by
+    # byte-oriented string ops. Under a C/POSIX locale bash counts bytes, not
+    # characters, which corrupts multi-byte UTF-8 when truncating/padding.
+    # Switch this process to a UTF-8 locale when one is available.
+    if ui_is_utf8_locale; then
+        return 0
+    fi
+    if ! command -v locale >/dev/null 2>&1; then
+        return 0
+    fi
+    if locale -a 2>/dev/null | grep -qiE '^C\.utf-?8$'; then
+        export LC_ALL=C.UTF-8
+    elif locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
+        export LC_ALL=en_US.UTF-8
+    fi
+    return 0
+}
+
 ui_init() {
+    ui_ensure_utf8_locale
     local no_color=0
     NO_COLOR_SET=0
     if [[ -n "${NO_COLOR+x}" ]]; then
@@ -281,7 +308,14 @@ repeat_char() {
 
 fit_text() {
     # Truncate plain text to $2 visible characters (with an ellipsis if needed).
+    # Under a non-UTF-8 locale bash slicing is byte-based and would corrupt
+    # multi-byte characters, so never slice there (ui_ensure_utf8_locale
+    # normally switches to UTF-8 first; this is the belt-and-braces guard).
     local text="${1:-}" width="$2"
+    if ! ui_is_utf8_locale; then
+        printf '%s' "$text"
+        return 0
+    fi
     if (( ${#text} > width )); then
         if (( width > 1 )); then
             text="${text:0:width-1}…"
