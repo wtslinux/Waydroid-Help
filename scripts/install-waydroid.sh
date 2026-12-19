@@ -74,6 +74,7 @@ MODULES_LOAD_CONF="/etc/modules-load.d/waydroid.conf"
 SERVICE_NAME="waydroid-container.service"
 MIN_FREE_GB=8
 WAYDROID_NET_SCRIPT="/usr/lib/waydroid/data/scripts/waydroid-net.sh"
+NFT_DROPIN_PATH="/etc/systemd/system/waydroid-container.service.d/nft.conf"
 WAYDROID_BRIDGE="waydroid0"
 
 SYSTEM_TYPE="GAPPS"          # selected Waydroid image: GAPPS (default) or VANILLA
@@ -151,6 +152,7 @@ DNSMASQ_BIN=""
 NET_PORT_CONFLICT=""
 NET_FAILURE_REASON=""
 NET_FAILURE_KIND=""
+NFT_DROPIN_TRIED=0
 
 # Pre-flight result rows (key -> status/detail) displayed in the summary table.
 declare -A RESULT_STATUS=()
@@ -1500,11 +1502,118 @@ detect_legacy_table_error() {
 
 box_row_wrapped() {
     # Like box_row but wraps instead of truncating: long exact commands and
-    # error reasons stay complete (no ellipsis) inside the box.
+    # error reasons stay complete (no ellipsis) inside the box. Words longer
+    # than the box width are hard-split so they are never ellipsized either.
     local text="$1" line=""
+    local inner=$(( UI_WIDTH - 4 ))
     while IFS= read -r line; do
+        while (( ${#line} > inner )); do
+            box_row "${line:0:inner}"
+            line="${line:inner}"
+        done
         box_row "$line"
-    done < <(wrap_text "$text" $(( UI_WIDTH - 4 )))
+    done < <(wrap_text "$text" "$inner")
+}
+
+nft_dropin_is_set() {
+    [[ -f "$NFT_DROPIN_PATH" ]] \
+        && grep -Eq '^[[:space:]]*Environment="?LXC_USE_NFT=true"?' "$NFT_DROPIN_PATH" 2>/dev/null
+}
+
+nft_ruleset_ok() {
+    command -v nft >/dev/null 2>&1 && sudo nft list ruleset >/dev/null 2>&1
+}
+
+write_nft_dropin() {
+    # Designed for run_with_spinner (output captured, printed on failure).
+    local dir=""
+    dir="$(dirname "$NFT_DROPIN_PATH")"
+    sudo install -d -m 0755 "$dir" || return 1
+    if [[ -f "$NFT_DROPIN_PATH" ]]; then
+        local backup="${NFT_DROPIN_PATH}.bak.$(date +%Y%m%d-%H%M%S)"
+        sudo cp -a "$NFT_DROPIN_PATH" "$backup" || return 1
+        printf 'Backed up existing drop-in to %s\n' "$backup"
+        if grep -Eq '^[[:space:]]*\[Service\]' "$NFT_DROPIN_PATH" 2>/dev/null; then
+            printf '%s\n' 'Environment=LXC_USE_NFT=true' | sudo tee -a "$NFT_DROPIN_PATH" >/dev/null || return 1
+        else
+            printf '%s\n' '[Service]' 'Environment=LXC_USE_NFT=true' | sudo tee -a "$NFT_DROPIN_PATH" >/dev/null || return 1
+        fi
+    else
+        printf '%s\n' '[Service]' 'Environment=LXC_USE_NFT=true' | sudo tee "$NFT_DROPIN_PATH" >/dev/null || return 1
+    fi
+    sudo chmod 0644 "$NFT_DROPIN_PATH" || true
+    return 0
+}
+
+restart_waydroid_container_service() {
+    sudo systemctl daemon-reload || return $?
+    sudo systemctl restart "$SERVICE_NAME"
+}
+
+offer_nft_dropin_retry() {
+    # Legacy-table failure + working nft: offer the LXC_USE_NFT=true systemd
+    # drop-in, restart the container service, and re-test waydroid-net.sh
+    # exactly once. Returns 0 only when the re-test truly passes (no legacy
+    # error in output); otherwise the caller keeps the failure path.
+    if (( NFT_DROPIN_TRIED )); then
+        return 1
+    fi
+    NFT_DROPIN_TRIED=1
+    if [[ "$NET_FAILURE_KIND" != "legacy-table" ]]; then
+        return 1
+    fi
+    ensure_sudo
+    if ! nft_ruleset_ok; then
+        log_info "'sudo nft list ruleset' did not succeed; the NFT drop-in retry is not applicable."
+        return 1
+    fi
+    if nft_dropin_is_set; then
+        log_info "Drop-in already sets LXC_USE_NFT=true: ${NFT_DROPIN_PATH}"
+    else
+        log_info "Detected: legacy iptables tables fail but nft works. ${NFT_DROPIN_PATH} does not set LXC_USE_NFT=true yet."
+    fi
+    if ! confirm "Create/use the LXC_USE_NFT=true drop-in, run systemctl daemon-reload && systemctl restart ${SERVICE_NAME}, and re-test waydroid-net.sh once?"; then
+        log_warn "NFT drop-in retry declined; network remains unverified."
+        return 1
+    fi
+    ensure_sudo
+    if ! nft_dropin_is_set; then
+        if ! run_with_spinner "Creating NFT service drop-in (LXC_USE_NFT=true)" write_nft_dropin; then
+            log_warn "Could not create ${NFT_DROPIN_PATH}; skipping the NFT retry."
+            log_info "Manual fix: sudo install -d ${NET_DROPIN_DIR:-$(dirname "$NFT_DROPIN_PATH")} && printf '[Service]\\nEnvironment=LXC_USE_NFT=true\\n' | sudo tee ${NFT_DROPIN_PATH}"
+            return 1
+        fi
+        log_ok "Wrote ${NFT_DROPIN_PATH} ([Service] Environment=LXC_USE_NFT=true)."
+    fi
+    if ! run_with_spinner "Reloading systemd and restarting ${SERVICE_NAME}" restart_waydroid_container_service; then
+        log_warn "Service restart failed; cannot rely on the drop-in yet."
+        log_info "Inspect: systemctl status ${SERVICE_NAME}; journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+        return 1
+    fi
+    if ! service_is_active; then
+        log_warn "${SERVICE_NAME} is not active after restart; skipping the re-test."
+        return 1
+    fi
+    # Re-test exactly once (stop first so bridge state is clean).
+    ensure_tmp_dir || return 1
+    local retry_log="" rc=0 exact_cmd="sudo ${WAYDROID_NET_SCRIPT} start"
+    retry_log="$(mktemp "${TMP_DIR}/waydroid-net-retry.XXXXXX")" || return 1
+    sudo "$WAYDROID_NET_SCRIPT" stop >/dev/null 2>&1 || true
+    sudo "$WAYDROID_NET_SCRIPT" start >"$retry_log" 2>&1 || rc=$?
+    if (( rc == 0 )) && grep -Eq "$LEGACY_TABLE_PATTERN" "$retry_log" 2>/dev/null; then
+        detect_legacy_table_error "$retry_log" || true
+        rc=1
+    fi
+    if (( rc != 0 )); then
+        log_warn "Re-test after NFT drop-in still failed: ${exact_cmd}"
+        print_captured_log "$retry_log" 1
+        rm -f -- "$retry_log" 2>/dev/null || true
+        return 1
+    fi
+    rm -f -- "$retry_log" 2>/dev/null || true
+    NETWORK_READY=1
+    log_ok "Network recovered with LXC_USE_NFT=true drop-in (${exact_cmd})."
+    return 0
 }
 
 probe_waydroid_network() {
@@ -1550,6 +1659,11 @@ probe_waydroid_network() {
     if run_with_spinner "Resetting Waydroid network (waydroid-net.sh stop -> start)" waydroid_net_reset; then
         NETWORK_READY=1
         log_ok "Waydroid network recovered after stop -> start reset (${exact_cmd})."
+        return 0
+    fi
+
+    # Legacy tables broken but nft works: try the LXC_USE_NFT=true drop-in once.
+    if [[ "$NET_FAILURE_KIND" == "legacy-table" ]] && offer_nft_dropin_retry; then
         return 0
     fi
 
@@ -1719,6 +1833,8 @@ print_verify_failed_summary() {
         box_row_wrapped "grep -n iptables ${WAYDROID_NET_SCRIPT}"
         box_row_wrapped "sudo nft list ruleset"
         box_row_wrapped "Note: default iptables may be nft while waydroid-net.sh uses iptables-legacy."
+        box_row_wrapped "NFT drop-in: ${NFT_DROPIN_PATH} (Environment=LXC_USE_NFT=true)"
+        box_row_wrapped "sudo systemctl daemon-reload && sudo systemctl restart ${SERVICE_NAME}"
     fi
     box_row "Fix the issue above, then re-run:"
     box_row_wrapped "./scripts/${SCRIPT_NAME}"
